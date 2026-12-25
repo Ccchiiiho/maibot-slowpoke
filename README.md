@@ -104,7 +104,7 @@ allow_users = ["qq:你的QQ号"]
 
 ## 兼容性与开发测试
 
-- 宿主版本：MaiBot `1.4.0 ~ 1.99.99`（SDK `2.20.0 ~ 2.99.99`）
+- 宿主版本：MaiBot `1.4.0 ~ 1.5.99`（SDK `2.20.0 ~ 2.99.99`）
   - `1.4.0 ~ 1.4.8` 无 `image.get_by_hash` 时自动平滑回退同机 `data/images` 安全读盘；
   - `1.4.0 ~ 1.4.5` 未配置 `fast_model` 任务时吐槽自动回退 `utils`；旧版 SDK 参数签名与无 `ctx.personality` 均内置兼容回退。
 - 依赖：`pillow>=10.0`、`httpx>=0.27`（可选 `numpy` 加速向量点积，未安装时自动使用纯 Python 回退）

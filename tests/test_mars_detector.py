@@ -296,7 +296,10 @@ class TestStandaloneFeaturesAndManifest(unittest.TestCase):
         self.assertEqual(manifest["name"], "火星救援")
         self.assertIn("maibot-slowpoke", manifest["urls"]["repository"])
         self.assertEqual(manifest["host_application"]["min_version"], "1.4.0")
-        self.assertEqual(manifest["host_application"]["max_version"], "1.99.99")
+        self.assertEqual(manifest["host_application"]["max_version"], "1.5.99")
+        self.assertFalse(
+            any(p in ("99", "999") for p in manifest["host_application"]["max_version"].split(".")[:2])
+        )
         self.assertEqual(manifest["sdk"]["min_version"], "2.20.0")
         self.assertEqual(manifest["display"]["icon"]["type"], "local")
         icon_path = Path(__file__).resolve().parents[1] / manifest["display"]["icon"]["value"]
