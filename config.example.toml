@@ -1,0 +1,63 @@
+# MaiBot 火星救援插件（chiho.slowpoke）示例配置（商店默认模板）
+# 本地部署时插件会自动生成或读取同目录 config.toml
+
+[plugin]
+enabled = true
+config_version = "1.0.0"
+
+[scope]
+# whitelist：仅对白名单群生效（群内发 /火星救援 开启 即可添加）
+# all：全部群生效（群内发 /火星救援 关闭 可单独停用）
+mode = "whitelist"
+whitelist_groups = []
+blacklist_groups = []
+# 若希望 MaiBot 群发言频率倍率为 0 时同时静默火星吐槽，可设为 true
+respect_zero_frequency = false
+
+[detection]
+min_age_minutes = 30.0
+max_age_days = 14.0
+max_records_per_session = 3000
+min_text_length = 12
+min_image_description_length = 15
+ignore_same_sender_hours = 2.0
+enable_url_match = true
+enable_exact_hash_match = true
+enable_phash_match = true
+phash_strict_distance = 4
+phash_review_distance = 10
+enable_vector_match = true
+embedding_task = "embedding"
+vector_threshold = 0.74
+vector_top_k = 3
+image_wait_seconds = 15.0
+# 若你的 VLM 识图提示词带【分类】标签，命中以下分类的图片只走哈希查重、不进文本向量
+skip_vector_image_categories = ["插图", "COS", "壁纸", "梗图", "照片", "不确定"]
+
+[decision]
+enabled = true
+# 可选：gemini_decisions / openrouter / typesafe / mai_decisions
+provider = "gemini_decisions"
+# 留空自动使用对应 provider 默认端点；如需自定义反代再填写完整端点
+api_base = ""
+# 支持直填、env:环境变量名，或留空自动读取对应环境变量
+api_key = ""
+model = "gemini-decision-2"
+proxy_url = "inherit"
+timeout_ms = 3500
+min_confidence = 0.80
+verify_deterministic_hits = false
+
+[roast]
+# 留空时默认走 task_name（如 fast_model / utils），绝不占用主 replyer 模型；
+# 也可直接填入模型目录中的具体轻量模型名称
+model_name = ""
+task_name = "fast_model"
+temperature = 0.9
+max_tokens = 240
+fallback_to_template = false
+set_reply = true
+sync_to_maisaka_history = true
+group_cooldown_seconds = 180
+event_dedup_seconds = 3600
+observe_only = false

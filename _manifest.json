@@ -1,0 +1,62 @@
+{
+  "manifest_version": 2,
+  "id": "chiho.slowpoke",
+  "version": "1.0.0",
+  "name": "火星救援",
+  "description": "MaiBot 1.4+ 原生群聊火星救援（旧闻/旧图重发检测）插件：完全基于官方 SDK，零阻塞入站、复用宿主图转文与本地 dHash、原生 Embedding 粗召回、Decision 模型（Gemini Decision 2 / Jev / MAI Decision 1）5 分类精判，以及独立轻量模型人设吐槽。",
+  "author": {
+    "name": "Chiho",
+    "url": "https://github.com/Ccchiiiho"
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/Ccchiiiho/maibot-slowpoke",
+    "homepage": "https://github.com/Ccchiiiho/maibot-slowpoke"
+  },
+  "host_application": {
+    "min_version": "1.4.0",
+    "max_version": "1.99.99"
+  },
+  "sdk": {
+    "min_version": "2.20.0",
+    "max_version": "2.99.99"
+  },
+  "plugin_type": "management",
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "assets/icon.svg",
+      "fallback": "radar"
+    }
+  },
+  "dependencies": [
+    {
+      "type": "python_package",
+      "name": "pillow",
+      "version_spec": ">=10.0"
+    },
+    {
+      "type": "python_package",
+      "name": "httpx",
+      "version_spec": ">=0.27"
+    }
+  ],
+  "capabilities": [
+    "database.get",
+    "image.get_by_hash",
+    "llm.embed",
+    "llm.generate",
+    "personality.get_current",
+    "config.get",
+    "send.text",
+    "send.hybrid",
+    "frequency.get_adjust"
+  ],
+  "changelog": "CHANGELOG.md",
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  }
+}

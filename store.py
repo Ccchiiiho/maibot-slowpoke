@@ -1,0 +1,703 @@
+"""火星检测本地 SQLite 存储：严格按 session_id 跨群隔离，支持 URL / SHA-256 / dHash / 向量检索与群开关持久化。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Iterable, Optional, Sequence
+
+from .features import dot_normalized, hamming_distance_hex, unpack_vector
+
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover
+    _np = None
+
+
+@dataclass(frozen=True)
+class MarsEntry:
+    """单条同群历史火星索引记录。"""
+
+    entry_id: int
+    session_id: str
+    message_id: str
+    sender_id: str
+    sender_name: str
+    timestamp: float
+    summary_text: str
+    urls: tuple[str, ...]
+    image_hashes: tuple[str, ...]
+    image_phashes: tuple[str, ...]
+    image_categories: tuple[str, ...]
+    embedding_dim: int = 0
+
+
+def _decode_str_tuple(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(str(x) for x in parsed if str(x))
+
+
+def _row_to_entry(row: sqlite3.Row) -> MarsEntry:
+    return MarsEntry(
+        entry_id=int(row["id"]),
+        session_id=str(row["session_id"]),
+        message_id=str(row["message_id"]),
+        sender_id=str(row["sender_id"] or ""),
+        sender_name=str(row["sender_name"] or ""),
+        timestamp=float(row["timestamp"] or 0.0),
+        summary_text=str(row["summary_text"] or ""),
+        urls=_decode_str_tuple(row["urls_json"]),
+        image_hashes=_decode_str_tuple(row["image_hashes_json"]),
+        image_phashes=_decode_str_tuple(row["image_phashes_json"]),
+        image_categories=_decode_str_tuple(row["image_categories_json"]),
+        embedding_dim=int(row["embedding_dim"] or 0),
+    )
+
+
+def _passes_sender_filter(
+    row_sender_id: str,
+    row_ts: float,
+    *,
+    same_sender_id: str,
+    same_sender_cutoff_ts: float,
+) -> bool:
+    if same_sender_id and same_sender_cutoff_ts > 0 and row_sender_id == same_sender_id:
+        return row_ts <= same_sender_cutoff_ts
+    return True
+
+
+class MarsStore:
+    """线程安全的轻量 SQLite 火星索引库（严守 session_id 隔离）。"""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._lock = threading.Lock()
+        self._conn: Optional[sqlite3.Connection] = None
+        self._group_overrides_cache: Optional[dict[str, bool]] = None
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS mars_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                timestamp REAL NOT NULL,
+                summary_text TEXT NOT NULL DEFAULT '',
+                urls_json TEXT NOT NULL DEFAULT '[]',
+                image_hashes_json TEXT NOT NULL DEFAULT '[]',
+                image_phashes_json TEXT NOT NULL DEFAULT '[]',
+                image_categories_json TEXT NOT NULL DEFAULT '[]',
+                embedding BLOB,
+                embedding_dim INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(session_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mars_entries_session_ts
+                ON mars_entries (session_id, timestamp);
+
+            CREATE TABLE IF NOT EXISTS mars_url_index (
+                session_id TEXT NOT NULL,
+                norm_url TEXT NOT NULL,
+                entry_id INTEGER NOT NULL,
+                timestamp REAL NOT NULL,
+                PRIMARY KEY (session_id, norm_url, entry_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mars_url_lookup
+                ON mars_url_index (session_id, norm_url, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_mars_url_entry_id
+                ON mars_url_index (entry_id);
+
+            CREATE TABLE IF NOT EXISTS mars_hash_index (
+                session_id TEXT NOT NULL,
+                image_hash TEXT NOT NULL,
+                entry_id INTEGER NOT NULL,
+                timestamp REAL NOT NULL,
+                PRIMARY KEY (session_id, image_hash, entry_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mars_hash_lookup
+                ON mars_hash_index (session_id, image_hash, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_mars_hash_entry_id
+                ON mars_hash_index (entry_id);
+
+            CREATE TABLE IF NOT EXISTS mars_group_overrides (
+                group_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            """
+        )
+        conn.commit()
+        self._conn = conn
+        return conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+            self._group_overrides_cache = None
+
+    def upsert_entry(
+        self,
+        *,
+        session_id: str,
+        message_id: str,
+        sender_id: str,
+        sender_name: str,
+        timestamp: float,
+        summary_text: str,
+        urls: Sequence[str] = (),
+        image_hashes: Sequence[str] = (),
+        image_phashes: Sequence[str] = (),
+        image_categories: Sequence[str] = (),
+        embedding_blob: bytes | None = None,
+        embedding_dim: int = 0,
+    ) -> int:
+        clean_urls = list(dict.fromkeys(str(u) for u in urls if u))
+        clean_hashes = list(dict.fromkeys(str(h).lower() for h in image_hashes if h))
+        clean_phashes = list(dict.fromkeys(str(p).lower() for p in image_phashes if p))
+        clean_cats = [str(c) for c in image_categories if c]
+
+        with self._lock:
+            conn = self._ensure_conn()
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO mars_entries (
+                        session_id, message_id, sender_id, sender_name, timestamp,
+                        summary_text, urls_json, image_hashes_json, image_phashes_json,
+                        image_categories_json, embedding, embedding_dim
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id, message_id) DO UPDATE SET
+                        sender_id = excluded.sender_id,
+                        sender_name = excluded.sender_name,
+                        timestamp = excluded.timestamp,
+                        summary_text = excluded.summary_text,
+                        urls_json = excluded.urls_json,
+                        image_hashes_json = excluded.image_hashes_json,
+                        image_phashes_json = excluded.image_phashes_json,
+                        image_categories_json = excluded.image_categories_json,
+                        embedding = COALESCE(excluded.embedding, mars_entries.embedding),
+                        embedding_dim = CASE WHEN excluded.embedding IS NOT NULL THEN excluded.embedding_dim ELSE mars_entries.embedding_dim END
+                    """,
+                    (
+                        session_id,
+                        message_id,
+                        sender_id,
+                        sender_name,
+                        float(timestamp),
+                        summary_text,
+                        json.dumps(clean_urls, ensure_ascii=False),
+                        json.dumps(clean_hashes, ensure_ascii=False),
+                        json.dumps(clean_phashes, ensure_ascii=False),
+                        json.dumps(clean_cats, ensure_ascii=False),
+                        embedding_blob,
+                        int(embedding_dim) if embedding_blob else 0,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT id FROM mars_entries WHERE session_id = ? AND message_id = ?",
+                    (session_id, message_id),
+                ).fetchone()
+                entry_id = int(row["id"]) if row is not None else int(cur.lastrowid or 0)
+
+                conn.execute("DELETE FROM mars_url_index WHERE entry_id = ?", (entry_id,))
+                for u in clean_urls:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO mars_url_index (session_id, norm_url, entry_id, timestamp)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (session_id, u, entry_id, float(timestamp)),
+                    )
+                conn.execute("DELETE FROM mars_hash_index WHERE entry_id = ?", (entry_id,))
+                for h in clean_hashes:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO mars_hash_index (session_id, image_hash, entry_id, timestamp)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (session_id, h, entry_id, float(timestamp)),
+                    )
+                conn.commit()
+                return entry_id
+            except Exception:
+                conn.rollback()
+                raise
+
+    def find_by_urls(
+        self,
+        session_id: str,
+        urls: Iterable[str],
+        *,
+        min_ts: float,
+        max_ts: float,
+        exclude_message_id: str = "",
+        same_sender_id: str = "",
+        same_sender_cutoff_ts: float = 0.0,
+    ) -> Optional[tuple[MarsEntry, str]]:
+        norm_urls = [str(u) for u in urls if u]
+        if not session_id or not norm_urls or max_ts < min_ts:
+            return None
+        placeholders = ",".join("?" for _ in norm_urls)
+        sender_clause = ""
+        sender_params: tuple[Any, ...] = ()
+        if same_sender_id and same_sender_cutoff_ts > 0:
+            sender_clause = "AND NOT (e.sender_id = ? AND e.timestamp > ?)"
+            sender_params = (same_sender_id, float(same_sender_cutoff_ts))
+        with self._lock:
+            conn = self._ensure_conn()
+            row = conn.execute(
+                f"""
+                SELECT e.*, u.norm_url AS matched_url
+                FROM mars_url_index u
+                JOIN mars_entries e ON e.id = u.entry_id
+                WHERE u.session_id = ?
+                  AND e.session_id = ?
+                  AND u.norm_url IN ({placeholders})
+                  AND u.timestamp >= ?
+                  AND u.timestamp <= ?
+                  AND e.message_id != ?
+                  {sender_clause}
+                ORDER BY u.timestamp ASC
+                LIMIT 1
+                """,
+                (
+                    session_id,
+                    session_id,
+                    *norm_urls,
+                    float(min_ts),
+                    float(max_ts),
+                    exclude_message_id,
+                    *sender_params,
+                ),
+            ).fetchone()
+        if row is None:
+            return None
+        return _row_to_entry(row), str(row["matched_url"])
+
+    def find_by_image_hashes(
+        self,
+        session_id: str,
+        image_hashes: Iterable[str],
+        *,
+        min_ts: float,
+        max_ts: float,
+        exclude_message_id: str = "",
+        same_sender_id: str = "",
+        same_sender_cutoff_ts: float = 0.0,
+    ) -> Optional[tuple[MarsEntry, str]]:
+        clean = [str(h).lower() for h in image_hashes if h]
+        if not session_id or not clean or max_ts < min_ts:
+            return None
+        placeholders = ",".join("?" for _ in clean)
+        sender_clause = ""
+        sender_params: tuple[Any, ...] = ()
+        if same_sender_id and same_sender_cutoff_ts > 0:
+            sender_clause = "AND NOT (e.sender_id = ? AND e.timestamp > ?)"
+            sender_params = (same_sender_id, float(same_sender_cutoff_ts))
+        with self._lock:
+            conn = self._ensure_conn()
+            row = conn.execute(
+                f"""
+                SELECT e.*, h.image_hash AS matched_hash
+                FROM mars_hash_index h
+                JOIN mars_entries e ON e.id = h.entry_id
+                WHERE h.session_id = ?
+                  AND e.session_id = ?
+                  AND h.image_hash IN ({placeholders})
+                  AND h.timestamp >= ?
+                  AND h.timestamp <= ?
+                  AND e.message_id != ?
+                  {sender_clause}
+                ORDER BY h.timestamp ASC
+                LIMIT 1
+                """,
+                (
+                    session_id,
+                    session_id,
+                    *clean,
+                    float(min_ts),
+                    float(max_ts),
+                    exclude_message_id,
+                    *sender_params,
+                ),
+            ).fetchone()
+        if row is None:
+            return None
+        return _row_to_entry(row), str(row["matched_hash"])
+
+    def find_by_phash(
+        self,
+        session_id: str,
+        phashes: Sequence[str],
+        *,
+        max_distance: int,
+        min_ts: float,
+        max_ts: float,
+        exclude_message_id: str = "",
+        same_sender_id: str = "",
+        same_sender_cutoff_ts: float = 0.0,
+    ) -> Optional[tuple[MarsEntry, int]]:
+        clean = [str(p).lower() for p in phashes if p]
+        if not session_id or not clean or max_distance < 0 or max_ts < min_ts:
+            return None
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                """
+                SELECT id, sender_id, timestamp, image_phashes_json
+                FROM mars_entries
+                WHERE session_id = ?
+                  AND timestamp >= ?
+                  AND timestamp <= ?
+                  AND message_id != ?
+                  AND image_phashes_json != '[]'
+                ORDER BY timestamp ASC
+                """,
+                (session_id, float(min_ts), float(max_ts), exclude_message_id),
+            ).fetchall()
+
+        best_id: Optional[int] = None
+        best_dist = max_distance + 1
+        for row in rows:
+            if not _passes_sender_filter(
+                str(row["sender_id"] or ""),
+                float(row["timestamp"] or 0.0),
+                same_sender_id=same_sender_id,
+                same_sender_cutoff_ts=same_sender_cutoff_ts,
+            ):
+                continue
+            stored = _decode_str_tuple(row["image_phashes_json"])
+            if not stored:
+                continue
+            local_min = min(hamming_distance_hex(q, s) for q in clean for s in stored)
+            if local_min <= max_distance and local_min < best_dist:
+                best_dist = local_min
+                best_id = int(row["id"])
+                if best_dist == 0:
+                    break
+        if best_id is None:
+            return None
+        with self._lock:
+            conn = self._ensure_conn()
+            full_row = conn.execute("SELECT * FROM mars_entries WHERE id = ?", (best_id,)).fetchone()
+        if full_row is None:
+            return None
+        return _row_to_entry(full_row), best_dist
+
+    def find_by_vector(
+        self,
+        session_id: str,
+        query_blob: bytes,
+        *,
+        query_dim: int,
+        threshold: float,
+        top_k: int,
+        min_ts: float,
+        max_ts: float,
+        exclude_message_id: str = "",
+        same_sender_id: str = "",
+        same_sender_cutoff_ts: float = 0.0,
+    ) -> list[tuple[MarsEntry, float]]:
+        if not session_id or not query_blob or query_dim <= 0 or max_ts < min_ts:
+            return []
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                """
+                SELECT id, sender_id, timestamp, embedding
+                FROM mars_entries
+                WHERE session_id = ?
+                  AND timestamp >= ?
+                  AND timestamp <= ?
+                  AND message_id != ?
+                  AND embedding IS NOT NULL
+                  AND embedding_dim = ?
+                ORDER BY timestamp DESC
+                """,
+                (session_id, float(min_ts), float(max_ts), exclude_message_id, int(query_dim)),
+            ).fetchall()
+
+        if not rows:
+            return []
+
+        eligible_rows: list[sqlite3.Row] = []
+        for row in rows:
+            if _passes_sender_filter(
+                str(row["sender_id"] or ""),
+                float(row["timestamp"] or 0.0),
+                same_sender_id=same_sender_id,
+                same_sender_cutoff_ts=same_sender_cutoff_ts,
+            ):
+                eligible_rows.append(row)
+        if not eligible_rows:
+            return []
+
+        scored_ids: list[tuple[int, float, float]] = []
+        if _np is not None:
+            q_vec = _np.frombuffer(query_blob, dtype=_np.float32)
+            valid_rows: list[sqlite3.Row] = []
+            blobs: list[bytes] = []
+            expected_bytes = query_dim * 4
+            for row in eligible_rows:
+                blob = row["embedding"]
+                if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) == expected_bytes:
+                    valid_rows.append(row)
+                    blobs.append(bytes(blob))
+            if valid_rows:
+                mat = _np.frombuffer(b"".join(blobs), dtype=_np.float32).reshape(len(valid_rows), query_dim)
+                sims = mat @ q_vec
+                for row, sim in zip(valid_rows, sims.tolist()):
+                    if sim >= threshold:
+                        scored_ids.append((int(row["id"]), float(sim), float(row["timestamp"] or 0.0)))
+        else:
+            q_arr = unpack_vector(query_blob)
+            for row in eligible_rows:
+                blob = row["embedding"]
+                if not blob:
+                    continue
+                sim = dot_normalized(q_arr, unpack_vector(bytes(blob)))
+                if sim >= threshold:
+                    scored_ids.append((int(row["id"]), float(sim), float(row["timestamp"] or 0.0)))
+
+        if not scored_ids:
+            return []
+
+        # 相似度高者优先，同相似度取更早发过的原消息
+        scored_ids.sort(key=lambda item: (-item[1], item[2]))
+        selected = scored_ids[: max(1, int(top_k))]
+        target_ids = [item[0] for item in selected]
+        placeholders = ",".join("?" for _ in target_ids)
+        with self._lock:
+            conn = self._ensure_conn()
+            hydrated = conn.execute(
+                f"SELECT * FROM mars_entries WHERE id IN ({placeholders})",
+                target_ids,
+            ).fetchall()
+        entry_by_id = {int(r["id"]): _row_to_entry(r) for r in hydrated}
+        result: list[tuple[MarsEntry, float]] = []
+        for entry_id, sim, _ in selected:
+            entry = entry_by_id.get(entry_id)
+            if entry is not None:
+                result.append((entry, sim))
+        return result
+
+    def find_pending_image_entries(
+        self,
+        session_id: str,
+        *,
+        min_ts: float,
+        limit: int = 8,
+    ) -> list[MarsEntry]:
+        if not session_id or limit <= 0:
+            return []
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM mars_entries
+                WHERE session_id = ?
+                  AND timestamp >= ?
+                  AND image_hashes_json != '[]'
+                  AND embedding IS NULL
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (session_id, float(min_ts), int(limit)),
+            ).fetchall()
+        return [_row_to_entry(r) for r in rows]
+
+    def update_entry_enrichment(
+        self,
+        entry_id: int,
+        *,
+        session_id: str,
+        timestamp: float,
+        summary_text: str,
+        urls: Sequence[str] = (),
+        image_categories: Sequence[str] = (),
+        embedding_blob: bytes | None = None,
+        embedding_dim: int = 0,
+    ) -> bool:
+        clean_urls = list(dict.fromkeys(str(u) for u in urls if u))
+        clean_cats = [str(c) for c in image_categories if c]
+        with self._lock:
+            conn = self._ensure_conn()
+            try:
+                existing = conn.execute(
+                    "SELECT urls_json, image_categories_json FROM mars_entries WHERE id = ? AND session_id = ?",
+                    (int(entry_id), session_id),
+                ).fetchone()
+                if existing is None:
+                    return False
+                merged_urls = list(dict.fromkeys([*_decode_str_tuple(existing["urls_json"]), *clean_urls]))
+                merged_cats = clean_cats or list(_decode_str_tuple(existing["image_categories_json"]))
+                conn.execute(
+                    """
+                    UPDATE mars_entries
+                    SET summary_text = CASE WHEN ? != '' THEN ? ELSE summary_text END,
+                        urls_json = ?,
+                        image_categories_json = ?,
+                        embedding = COALESCE(?, embedding),
+                        embedding_dim = CASE WHEN ? IS NOT NULL THEN ? ELSE embedding_dim END
+                    WHERE id = ? AND session_id = ?
+                    """,
+                    (
+                        summary_text,
+                        summary_text,
+                        json.dumps(merged_urls, ensure_ascii=False),
+                        json.dumps(merged_cats, ensure_ascii=False),
+                        embedding_blob,
+                        embedding_blob,
+                        int(embedding_dim) if embedding_blob else 0,
+                        int(entry_id),
+                        session_id,
+                    ),
+                )
+                for u in clean_urls:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO mars_url_index (session_id, norm_url, entry_id, timestamp)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (session_id, u, int(entry_id), float(timestamp)),
+                    )
+                conn.commit()
+                return True
+            except Exception:
+                conn.rollback()
+                raise
+
+    def prune_session(
+        self,
+        session_id: str,
+        *,
+        max_age_seconds: float,
+        max_records: int,
+        now: float | None = None,
+    ) -> int:
+        current = time.time() if now is None else float(now)
+        cutoff = current - max(60.0, float(max_age_seconds))
+        limit = max(50, int(max_records))
+        with self._lock:
+            conn = self._ensure_conn()
+            try:
+                expired_ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM mars_entries WHERE session_id = ? AND timestamp < ?",
+                        (session_id, cutoff),
+                    ).fetchall()
+                ]
+                overflow_ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        """
+                        SELECT id FROM mars_entries
+                        WHERE session_id = ?
+                        ORDER BY timestamp DESC, id DESC
+                        LIMIT -1 OFFSET ?
+                        """,
+                        (session_id, limit),
+                    ).fetchall()
+                ]
+                to_delete = list(dict.fromkeys([*expired_ids, *overflow_ids]))
+                if not to_delete:
+                    return 0
+                batch_size = 500
+                for start in range(0, len(to_delete), batch_size):
+                    chunk = to_delete[start : start + batch_size]
+                    placeholders = ",".join("?" for _ in chunk)
+                    conn.execute(f"DELETE FROM mars_url_index WHERE entry_id IN ({placeholders})", chunk)
+                    conn.execute(f"DELETE FROM mars_hash_index WHERE entry_id IN ({placeholders})", chunk)
+                    conn.execute(f"DELETE FROM mars_entries WHERE id IN ({placeholders})", chunk)
+                conn.commit()
+                return len(to_delete)
+            except Exception:
+                conn.rollback()
+                raise
+
+    def count_entries(self, session_id: str = "") -> int:
+        with self._lock:
+            conn = self._ensure_conn()
+            if session_id:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM mars_entries WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) AS c FROM mars_entries").fetchone()
+            return int(row["c"]) if row is not None else 0
+
+    def preload_group_overrides(self) -> dict[str, bool]:
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute("SELECT group_id, enabled FROM mars_group_overrides").fetchall()
+            loaded = {str(r["group_id"]): bool(int(r["enabled"])) for r in rows}
+            self._group_overrides_cache = loaded
+            return dict(loaded)
+
+    def set_group_override(self, group_id: str, enabled: bool) -> None:
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        with self._lock:
+            conn = self._ensure_conn()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO mars_group_overrides (group_id, enabled, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        updated_at = excluded.updated_at
+                    """,
+                    (gid, 1 if enabled else 0, time.time()),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            if self._group_overrides_cache is not None:
+                self._group_overrides_cache[gid] = bool(enabled)
+
+    def get_group_override(self, group_id: str) -> Optional[bool]:
+        gid = str(group_id or "").strip()
+        if not gid:
+            return None
+        cached = self._group_overrides_cache
+        if cached is not None:
+            return cached.get(gid)
+        return self.preload_group_overrides().get(gid)
+
+    def list_group_overrides(self) -> dict[str, bool]:
+        cached = self._group_overrides_cache
+        if cached is not None:
+            return dict(cached)
+        return self.preload_group_overrides()
