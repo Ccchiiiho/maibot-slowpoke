@@ -48,6 +48,7 @@ from .features import (
     is_mars_command,
     looks_like_command,
     pack_vector,
+    strip_ui_chrome_for_embedding,
 )
 from .image_reader import (
     ImageDigest,
@@ -1181,9 +1182,9 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 continue
             desc = str(row.get("description") or "").strip()
             if desc and not looks_like_refusal(desc):
-                parts.append(desc[:120])
+                parts.append(strip_ui_chrome_for_embedding(desc)[:480])
         if parts:
-            return " / ".join(parts)[:240]
+            return " / ".join(parts)[:600]
         return summary_text
 
     async def _verify_with_decision(
@@ -1215,14 +1216,14 @@ class MarsDetectorPlugin(MaiBotPlugin):
                     "age": format_elapsed_zh(max(0.0, msg_ts - cand.entry.timestamp)),
                     "sender": cand.entry.sender_name,
                     "signal": cand.score_desc,
-                    "summary": cand_summary[:240],
+                    "summary": cand_summary[:600],
                 }
             )
 
         state = {
             "current": {
                 "sender": current_sender,
-                "summary": resolved_current[:240],
+                "summary": resolved_current[:600],
             },
             "candidates": payload_candidates,
         }

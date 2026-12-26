@@ -46,6 +46,7 @@ from _slowpoke_test_pkg.features import (  # noqa: E402
     is_mars_command,
     looks_like_command,
     normalize_url,
+    strip_ui_chrome_for_embedding,
 )
 from _slowpoke_test_pkg.image_reader import (  # noqa: E402
     NativeImageReader,
@@ -334,6 +335,51 @@ class TestStandaloneFeaturesAndManifest(unittest.TestCase):
             normalize_url("https://example.com/item?post_id=101&pid=9&utm_campaign=x&mid=123"),
             "https://example.com/item?pid=9&post_id=101",
         )
+        # B站 b23.tv 分享短链的每次转发参数 bbid / ts / share_* 应剥离一致
+        self.assertEqual(
+            normalize_url("https://b23.tv/mC5Efqt?share_medium=android&share_source=qq&bbid=AAA&ts=111"),
+            normalize_url("https://b23.tv/mC5Efqt?share_medium=iphone&share_source=wechat&bbid=BBB&ts=222"),
+        )
+
+    def test_ui_chrome_stripping_and_long_screenshot_retention(self) -> None:
+        cfg = MarsDetectorConfig()
+        self.assertEqual(cfg.detection.vector_threshold, 0.66)
+        self.assertIn("动画", cfg.detection.skip_vector_image_categories)
+
+        bili_shot = (
+            "手机竖屏截图，顶部为安卓状态栏（左侧时间03:55及若干应用图标，右侧VPN、信号、电量29%）。"
+            "主体为哔哩哔哩（bilibili）动态网页/客户端界面：左上角关闭“×”、右上角“···”菜单，标题栏显示“某UP的动态”；"
+            "下方有粉色bilibili logo、搜索与用户图标、粉色“下载App”按钮。\n\n"
+            "正文区为用户“如纸苍白__”（左侧灰白长发女性头像，右侧粉色“+关注”按钮）发布的一则文字动态，"
+            "内容为介绍一位动画界嘉宾“今村亮”的采访/搜集提问：称本月第三次搜集提问的嘉宾来自动画界，即“今村亮”；"
+            "作为前SHAFT主力原画师参与过《向阳素描》《魔法少女小圆》《物语》系列，"
+            "并在Studio Bind与藤井慎吾共同创作《别当欧尼酱了！》，本季度《学生会也有洞！》亦由其担任角色设计。\n\n"
+            "底部为系统导航横条。整体为纯文字动态页面，无独立插画主体。"
+        )
+        cleaned = strip_ui_chrome_for_embedding(bili_shot)
+        self.assertNotIn("电量29%", cleaned)
+        self.assertNotIn("下载App", cleaned)
+        self.assertNotIn("系统导航横条", cleaned)
+        self.assertIn("今村亮", cleaned)
+        self.assertIn("学生会也有洞", cleaned)
+
+        sem = build_semantic_index_text("", [{"category": "截图", "body_description": bili_shot}], cfg.detection.skip_vector_image_categories)
+        self.assertIn("今村亮", sem)
+        self.assertIn("别当欧尼酱了", sem)
+        self.assertNotIn("电量29%", sem)
+
+        summary = build_display_summary("", [{"category": "截图", "body_description": bili_shot}], [])
+        self.assertIn("今村亮", summary)
+        self.assertIn("学生会也有洞", summary)
+        self.assertNotIn("电量29%", summary)
+
+        # 【动画】单帧画面描述跳过向量索引，避免稀释分享卡片正文
+        s_anim = build_semantic_index_text(
+            "",
+            [{"category": "动画", "body_description": "画面为动画风格人物帧，整体覆红色滤镜并带颗粒噪点，小女孩张嘴大哭"}],
+            cfg.detection.skip_vector_image_categories,
+        )
+        self.assertEqual(s_anim, "")
 
     def test_command_matching_and_decision_endpoint_helpers(self) -> None:
         self.assertTrue(is_mars_command("/火星救援"))

@@ -24,6 +24,8 @@ _TRACKING_PARAM_EXACT = frozenset(
         "s",
         "t",
         "si",
+        "bbid",
+        "ts",
         "from",
         "from_spmid",
         "mid",
@@ -244,6 +246,52 @@ def hamming_distance_hex(h1: str, h2: str) -> int:
     return (int(a, 16) ^ int(b, 16)).bit_count()
 
 
+_UI_CHROME_PAREN_RE = re.compile(
+    r"[（(][^（）()]{0,120}(?:状态栏|电量|信号|VPN|应用图标|个性签名|粉丝\d|关注\d|头像|关注按钮|\+关注|蓝标认证|黄色认证|三点菜单|齿轮图标)[^（）()]{0,120}[）)]"
+)
+_UI_CHROME_FOOTER_LINE_RE = re.compile(
+    r"^(?:图中二维码与链接仅作画面内容呈现|待确认[：:]|底部为系统导航|整体为纯文字|配图部分[：:]|底部显示转发\d).*$"
+)
+_UI_CHROME_SENTENCE_RE = re.compile(
+    r"(?:状态栏|电量\s*\d+%|VPN|信号|下载\s*App|App内打开|左上角关闭|右上角[^。；\n]{0,16}菜单|三点菜单|齿轮图标|显示原文|显示翻译|翻译自|系统导航横条|整体为纯文字动态|斜向水印|关注按钮|粉色\s*bilibili\s*logo|返回[”\"」]|私信[”\"」]按钮)"
+)
+_CORE_CONTENT_HINT_RE = re.compile(
+    r"(?:正文|内容为|写道|宣布|表示|介绍|预告|公告|采访|定档|发布|搜集提问|嘉宾|官宣|作品|动画|消息|称[：:「“\"])"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])\s*")
+
+
+def strip_ui_chrome_for_embedding(text: str) -> str:
+    """轻量剥离 VLM 图转文中的手机状态栏/平台按钮/水印等 UI 壳子废话，保留正文事实。
+
+    保守原则：只移除明显无正文的纯界面句与括号 UI 注释；若过滤后过短则回退原描述。
+    """
+    raw = str(text or "").strip()
+    if len(raw) < 40:
+        return raw
+
+    cleaned_paragraphs: list[str] = []
+    for para in raw.splitlines():
+        line = para.strip()
+        if not line or _UI_CHROME_FOOTER_LINE_RE.match(line):
+            continue
+        line = _UI_CHROME_PAREN_RE.sub("", line)
+        kept_sentences: list[str] = []
+        for sent in _SENTENCE_SPLIT_RE.split(line):
+            s = sent.strip()
+            if not s:
+                continue
+            if _UI_CHROME_SENTENCE_RE.search(s) and not _CORE_CONTENT_HINT_RE.search(s):
+                continue
+            kept_sentences.append(s)
+        merged = _WHITESPACE_RE.sub(" ", "".join(kept_sentences)).strip(" ；;，,")
+        if merged:
+            cleaned_paragraphs.append(merged)
+
+    result = "\n".join(cleaned_paragraphs).strip()
+    return result if len(result) >= 20 else raw
+
+
 def build_semantic_index_text(
     plain_text: str,
     image_digests: Sequence[Any],
@@ -251,13 +299,13 @@ def build_semantic_index_text(
     *,
     min_text_length: int = 12,
     min_image_description_length: int = 15,
-    max_chars: int = 900,
+    max_chars: int = 1200,
 ) -> str:
     """组装供 Embedding 粗召回使用的语义文本（同时兼容标准 MaiBot 图转文与带【分类】标签的图转文）。
 
     规则：
-    - 若图片描述带 `【分类】` 标签且命中 `skip_categories`（如 插图/COS/壁纸/梗图/照片），则跳过向量索引；
-    - 标准 MaiBot 默认无标签描述或其他分类，只要描述有效字数满足门槛即可入向量索引。
+    - 若图片描述带 `【分类】` 标签且命中 `skip_categories`（如 插图/COS/壁纸/梗图/照片/动画），则跳过向量索引；
+    - 标准 MaiBot 默认无标签描述或其他分类，先轻量剥离截图 UI 壳子再保留最长 800 字正文入向量索引。
     """
     excluded_cats = {str(c or "").strip().lower() for c in skip_categories if str(c or "").strip()}
     cleaned_text = strip_at_mentions(plain_text)
@@ -281,13 +329,14 @@ def build_semantic_index_text(
             continue
         if len(desc) < min_image_description_length:
             continue
+        core_desc = strip_ui_chrome_for_embedding(desc)
         prefix = f"[{cat}] " if cat else ""
-        img_parts.append(f"{prefix}{desc[:320]}")
+        img_parts.append(f"{prefix}{core_desc[:800]}")
 
     if img_parts:
         pieces = []
         if cleaned_text:
-            pieces.append(f"配文：{cleaned_text[:240]}")
+            pieces.append(f"配文：{cleaned_text[:280]}")
         pieces.append("图内容：" + "；".join(img_parts[:2]))
         return " | ".join(pieces)[:max_chars]
 
@@ -303,13 +352,13 @@ def build_display_summary(
     image_digests: Sequence[Any],
     urls: Sequence[str],
     *,
-    max_chars: int = 240,
+    max_chars: int = 600,
 ) -> str:
-    """构造供 Decision 与人设吐槽使用的紧凑内容摘要（不含敏感原文或长全文）。"""
+    """构造供 Decision 与人设吐槽使用的紧凑内容摘要（剥离截图 UI 壳子，保留正文要点）。"""
     cleaned_text = strip_at_mentions(plain_text)
     parts: list[str] = []
     if cleaned_text and not is_filler_text(cleaned_text):
-        parts.append(cleaned_text[:140])
+        parts.append(cleaned_text[:200])
     for item in image_digests[:2]:
         if isinstance(item, dict):
             if item.get("is_banned") or item.get("is_refused"):
@@ -322,8 +371,9 @@ def build_display_summary(
             cat = str(getattr(item, "category", "") or "").strip()
             desc = str(getattr(item, "body_description", "") or getattr(item, "description", "") or "").strip()
         if desc:
+            core_desc = strip_ui_chrome_for_embedding(desc)
             prefix = f"[{cat}]" if cat else ""
-            parts.append(f"{prefix}{desc[:120]}")
+            parts.append(f"{prefix}{core_desc[:480]}")
     if not parts and urls:
         parts.append(f"链接({urls[0][:80]})")
     summary = " / ".join(parts).strip()

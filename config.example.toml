@@ -28,11 +28,11 @@ phash_strict_distance = 4
 phash_review_distance = 10
 enable_vector_match = true
 embedding_task = "embedding"
-vector_threshold = 0.74
+vector_threshold = 0.66
 vector_top_k = 3
 image_wait_seconds = 15.0
 # 若你的 VLM 识图提示词带【分类】标签，命中以下分类的图片只走哈希查重、不进文本向量
-skip_vector_image_categories = ["插图", "COS", "壁纸", "梗图", "照片", "不确定"]
+skip_vector_image_categories = ["插图", "COS", "壁纸", "梗图", "照片", "动画", "不确定"]
 
 [decision]
 enabled = true

@@ -159,8 +159,8 @@ class MarsRoaster:
             "最早发过的人": "同一个人（自己复发）" if fact.same_sender else (fact.origin_sender or "群友"),
             "距离最早发过": elapsed,
             "火星原因": reason_desc,
-            "当前内容摘要": fact.current_summary[:180],
-            "历史原消息摘要": fact.origin_summary[:180],
+            "当前内容摘要": fact.current_summary[:360],
+            "历史原消息摘要": fact.origin_summary[:360],
         }
         user_prompt = "火星事实卡片：\n" + json.dumps(card, ensure_ascii=False, indent=2) + "\n\n直接给出你的吐槽："
 

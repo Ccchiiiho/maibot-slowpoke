@@ -101,7 +101,7 @@ class DetectionSection(PluginConfigBase):
         description="调用 MaiBot 宿主的嵌入任务名（默认 embedding）",
     )
     vector_threshold: float = Field(
-        default=0.74,
+        default=0.66,
         ge=0.50,
         le=0.98,
         description="向量余弦相似度达到该阈值才送交 Decision 精判",
@@ -119,7 +119,7 @@ class DetectionSection(PluginConfigBase):
         description="单条新图实时等待宿主原生 VLM 首看描述的最长秒数（超时不死等，后续随 Planner/消息自动懒补录；L0 同图查重 0ms 不等待）",
     )
     skip_vector_image_categories: list[str] = Field(
-        default_factory=lambda: ["插图", "COS", "壁纸", "梗图", "照片", "不确定"],
+        default_factory=lambda: ["插图", "COS", "壁纸", "梗图", "照片", "动画", "不确定"],
         description="若宿主图转文带【分类】标签且命中本列表，则跳过文本向量召回（仅保留 SHA-256 / dHash 防误报）；无标签描述默认允许入向量",
     )
 
