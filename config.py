@@ -95,7 +95,7 @@ class DetectionSection(PluginConfigBase):
         default=4,
         ge=0,
         le=16,
-        description="dHash 汉明距离 ≤ 该值视为严格命中，启用 Decision 且客户端已初始化时仍复核二次标注等差异",
+        description="dHash 汉明距离 ≤ 该值直接判为同图（无需再走 Decision）",
     )
     phash_review_distance: int = Field(
         default=10,
@@ -182,7 +182,7 @@ class DecisionSection(PluginConfigBase):
     )
     verify_deterministic_hits: bool = Field(
         default=False,
-        description="是否对 URL 和精确哈希命中也进行 Decision 复核。严格 dHash 命中的复核不受此开关影响",
+        description="URL / 精确哈希 / 严格 dHash 命中后是否也再过一次 Decision 复核",
     )
 
 

@@ -817,15 +817,8 @@ class MarsDetectorPlugin(MaiBotPlugin):
                                 )
                             )
 
-            def _should_verify_deterministic(cand: Optional[_Candidate]) -> bool:
-                if cand is None or self._decision_client is None:
-                    return False
-                if self.cfg.decision.verify_deterministic_hits:
-                    return True
-                return bool(self.cfg.decision.enabled and cand.match_kind == "phash_strict")
-
             need_image_wait = (
-                (deterministic_hit is None or _should_verify_deterministic(deterministic_hit))
+                deterministic_hit is None
                 and has_images
                 and bool(image_digests)
                 and float(dcfg.image_wait_seconds) > 0
@@ -874,7 +867,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
 
                 if max_ts >= min_ts:
                     new_urls = [u for u in urls if u not in prev_urls]
-                    if deterministic_hit is None and new_urls and dcfg.enable_url_match:
+                    if new_urls and dcfg.enable_url_match:
                         hit = await asyncio.to_thread(
                             store.find_by_urls,
                             session_id,
@@ -1063,7 +1056,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
             decision_label = "deterministic"
 
             if deterministic_hit is not None:
-                if _should_verify_deterministic(deterministic_hit):
+                if self.cfg.decision.verify_deterministic_hits and self._decision_client is not None:
                     confirmed, decision_label, decision_prob = await self._verify_with_decision(
                         current_sender=sender_name,
                         current_summary=summary_text,
