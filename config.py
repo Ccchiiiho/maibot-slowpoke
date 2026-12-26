@@ -58,6 +58,11 @@ class DetectionSection(PluginConfigBase):
         le=1440.0,
         description="与历史原消息至少间隔多少分钟才算火星（避免同一轮讨论误报）",
     )
+    phash_min_age_minutes: float = Field(
+        default=60.0,
+        ge=0.0,
+        description="严格 dHash 匹配的最小间隔（分钟），0 沿用通用间隔。向量和边缘 dHash 复核不受此限制",
+    )
     max_age_days: float = Field(
         default=14.0,
         ge=1.0,

@@ -19,6 +19,33 @@ except Exception:  # pragma: no cover
     _np = None
 
 
+def _group_phash_distance(current: Sequence[str], stored: Sequence[str], limit: int) -> int:
+    """同一历史消息内一对一匹配，取覆盖当前全部图片所需的最小距离上限。"""
+    if len(current) > len(stored):
+        return limit + 1
+    if len(current) == 1:
+        return min(hamming_distance_hex(current[0], old) for old in stored)
+    distances = [[hamming_distance_hex(q, old) for old in stored] for q in current]
+    if any(min(row) > limit for row in distances):
+        return limit + 1
+
+    def assign(i: int, seen: set[int], threshold: int) -> bool:
+        for j, distance in enumerate(distances[i]):
+            if distance > threshold or j in seen:
+                continue
+            seen.add(j)
+            if j not in owners or assign(owners[j], seen, threshold):
+                owners[j] = i
+                return True
+        return False
+
+    for threshold in sorted({d for row in distances for d in row if d <= limit}):
+        owners: dict[int, int] = {}
+        if all(assign(i, set(), threshold) for i in range(len(current))):
+            return threshold
+    return limit + 1
+
+
 @dataclass(frozen=True)
 class MarsEntry:
     """单条同群历史火星索引记录。"""
@@ -366,6 +393,8 @@ class MarsStore:
         max_distance: int,
         min_ts: float,
         max_ts: float,
+        strict_distance: int = -1,
+        strict_max_ts: Optional[float] = None,
         exclude_message_id: str = "",
         same_sender_id: str = "",
         same_sender_cutoff_ts: float = 0.0,
@@ -403,7 +432,10 @@ class MarsStore:
             stored = _decode_str_tuple(row["image_phashes_json"])
             if not stored:
                 continue
-            local_min = min(hamming_distance_hex(q, s) for q in clean for s in stored)
+            local_min = _group_phash_distance(clean, stored, max_distance)
+            # 选最近似候选前过滤，避免窗口内的同图遮住更早的有效记录。
+            if local_min <= strict_distance and strict_max_ts is not None and row["timestamp"] > strict_max_ts:
+                continue
             if local_min <= max_distance and local_min < best_dist:
                 best_dist = local_min
                 best_id = int(row["id"])

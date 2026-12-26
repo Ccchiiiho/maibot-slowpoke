@@ -1166,6 +1166,96 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_phash_requires_one_complete_historical_group(self) -> None:
+        from unittest.mock import AsyncMock
+        from _slowpoke_test_pkg.image_reader import ImageDigest
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            plugin = self._build_plugin(_FakeNativeCtx(self._tmp), cfg)
+            reader = plugin._ensure_image_reader()
+            a, b, c = "0" * 16, "f" * 16, "a" * 16
+            hashes = ["1" * 64, "2" * 64]
+            def pair(first, second):
+                return [ImageDigest(i, hashes[i], ph, "插图", "角色立绘" if ph else "", "角色立绘" if ph else "")
+                        for i, ph in enumerate((first, second))]
+
+            try:
+                for sid, initial, final, expected in (
+                    ("partial", pair(a, c), None, False),
+                    ("reuse", pair(a, "0" * 15 + "1"), None, False),
+                    ("reordered", pair(b, a), None, True),
+                    ("missing", pair(a, ""), pair(a, ""), False),
+                    ("late_partial", pair(c, ""), pair(c, b), False),
+                    ("late_full", pair(a, ""), pair(a, b), True),
+                ):
+                    for mid, phashes in (("old", [a, b]), ("another", [c])):
+                        plugin._ensure_store().upsert_entry(
+                            session_id=sid, message_id=mid, sender_id="u1", sender_name="原发",
+                            timestamp=1700000000, summary_text="角色立绘", urls=[],
+                            image_hashes=[], image_phashes=phashes)
+                    reader.read_message_digests = AsyncMock(side_effect=[initial, final])
+                    hit = await plugin.process_group_message(_make_group_msg(
+                        session_id=sid, message_id="new", timestamp=1700007200, sender_id="u2",
+                        image_items=[{"hash": h} for h in hashes]))
+                    self.assertEqual(bool(hit and hit["triggered"]), expected, sid)
+                    self.assertEqual(reader.read_message_digests.await_count, 2 if final else 1, sid)
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(run())
+
+    def test_strict_phash_window_filters_before_ranking(self) -> None:
+        store = MarsStore(self._tmp / "phash.sqlite3")
+        try:
+            for mid, ts, bits in (("recent", 4900, 0), ("edge", 4800, 5), ("old", 1400, 2)):
+                store.upsert_entry(
+                    session_id="s", message_id=mid, sender_id="u", sender_name="用户",
+                    timestamp=ts, summary_text="", urls=[], image_hashes=[],
+                    image_phashes=[f"{(1 << bits) - 1:016x}"])
+                hit = store.find_by_phash("s", ["0" * 16], max_distance=10, min_ts=1, max_ts=4940,
+                                          strict_distance=4, strict_max_ts=1400)
+                self.assertEqual(hit and hit[0].message_id, None if mid == "recent" else mid)
+        finally:
+            store.close()
+
+    def test_strict_phash_window_keeps_vector_decision(self) -> None:
+        async def run():
+            original = _make_png_bytes("grad")
+            compressed = _recompress_jpeg_bytes(original)
+            hashes = [hashlib.sha256(data).hexdigest() for data in (original, compressed)]
+            rows = {h: {"image_hash": h, "vlm_processed": True, "is_banned": False} for h in hashes}
+            ctx = _FakeNativeCtx(self._tmp, image_rows=rows, image_bytes=dict(zip(hashes, (original, compressed))),
+                                 embeddings={"星海": [1., 0., 0., 0.]})
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.detection.min_age_minutes = 1
+            captured = []
+            plugin = self._build_plugin(ctx, cfg, _make_mock_decision_client(captured=captured))
+            try:
+                for sid, age, news, expected in (
+                    ("early", 3599, False, None),
+                    ("vector", 120, True, "vector_decision"),
+                    ("boundary", 3600, True, "phash_strict"),
+                    ("disabled", 60, False, "phash_strict"),
+                ):
+                    if sid == "disabled":
+                        cfg.detection.phash_min_age_minutes = 0
+                    for row in rows.values():
+                        row["description"] = "【截图】星海动画官方宣布明年四月定档开播" if news else "【插图】角色立绘"
+                    captured.clear()
+                    for i, h in enumerate(hashes):
+                        hit = await plugin.process_group_message(_make_group_msg(
+                            session_id=sid, message_id=f"{sid}_{i}", sender_id=f"u{i}",
+                            timestamp=1_700_000_000 + i * age, image_items=[{"hash": h}]))
+                    self.assertEqual(hit and hit["match_kind"], expected, sid)
+                    self.assertEqual(len(captured), int(expected == "vector_decision"), sid)
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(run())
+
     def test_native_phash_recompression_and_zero_frequency_quiet(self) -> None:
         async def _run() -> None:
             t0 = 1_700_000_000.0

@@ -694,6 +694,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
         store = self._ensure_store()
         min_ts = msg_ts - float(dcfg.max_age_days) * 86400.0
         max_ts = msg_ts - float(dcfg.min_age_minutes) * 60.0
+        strict_max_ts = msg_ts - float(dcfg.phash_min_age_minutes) * 60.0
         same_sender_cutoff_ts = (
             msg_ts - float(dcfg.ignore_same_sender_hours) * 3600.0
             if dcfg.ignore_same_sender_hours > 0
@@ -718,12 +719,13 @@ class MarsDetectorPlugin(MaiBotPlugin):
 
         image_digests: list[ImageDigest] = []
         has_images = has_image_segments(message)
+        image_count = sum(1 for _ in iter_raw_image_components(message.get("raw_message")))
         deterministic_hit: Optional[_Candidate] = None
         review_candidates: list[_Candidate] = []
         need_image_wait = False
         prev_urls: set[str] = set()
         prev_hashes: set[str] = set()
-        prev_phashes: set[str] = set()
+        prev_phashes: list[str] = []
 
         # 1 & 2. 0ms 快速读取原生图片特征并执行 L0 确定性查重（不阻塞于慢 VLM）
         async with self._worker_sem:
@@ -784,13 +786,15 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             deterministic=True,
                         )
 
-                if deterministic_hit is None and image_phashes and dcfg.enable_phash_match:
+                if deterministic_hit is None and len(image_phashes) == image_count > 0 and dcfg.enable_phash_match:
                     max_dist = max(int(dcfg.phash_strict_distance), int(dcfg.phash_review_distance))
                     hit = await asyncio.to_thread(
                         store.find_by_phash,
                         session_id,
                         image_phashes,
                         max_distance=max_dist,
+                        strict_distance=dcfg.phash_strict_distance,
+                        strict_max_ts=strict_max_ts,
                         min_ts=min_ts,
                         max_ts=max_ts,
                         exclude_message_id=message_id,
@@ -827,7 +831,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
             if need_image_wait:
                 prev_urls = set(urls)
                 prev_hashes = set(image_hashes)
-                prev_phashes = set(image_phashes)
+                prev_phashes = image_phashes
                 # 先将已拿到的哈希/dHash 写入索引，确保等待期间同图不会被漏掉
                 early_summary = build_display_summary(plain_text, image_digests, urls)
                 await asyncio.to_thread(
@@ -910,14 +914,16 @@ class MarsDetectorPlugin(MaiBotPlugin):
                                 deterministic=True,
                             )
 
-                    new_phashes = [p for p in image_phashes if p not in prev_phashes]
-                    if deterministic_hit is None and new_phashes and dcfg.enable_phash_match:
+                    if (deterministic_hit is None and dcfg.enable_phash_match
+                            and len(image_phashes) == image_count > 0 and prev_phashes != image_phashes):
                         max_dist = max(int(dcfg.phash_strict_distance), int(dcfg.phash_review_distance))
                         hit = await asyncio.to_thread(
                             store.find_by_phash,
                             session_id,
-                            new_phashes,
+                            image_phashes,
                             max_distance=max_dist,
+                            strict_distance=dcfg.phash_strict_distance,
+                            strict_max_ts=strict_max_ts,
                             min_ts=min_ts,
                             max_ts=max_ts,
                             exclude_message_id=message_id,

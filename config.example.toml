@@ -21,6 +21,7 @@ verification_min_days = 7
 verification_proactive = true
 verification_web_fallback = true
 min_age_minutes = 30.0
+phash_min_age_minutes = 60.0
 max_age_days = 14.0
 max_records_per_session = 3000
 min_text_length = 12

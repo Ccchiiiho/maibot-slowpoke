@@ -97,6 +97,8 @@ allow_users = ["qq:你的QQ号"]
 
 - `scope.mode`：默认 `whitelist`（手动 `/火星救援 开启` 按群启用），也可切为 `all`（用 `/火星救援 关闭` 或 `blacklist_groups` 屏蔽）。
 - `detection.min_age_minutes` / `max_age_days` / `ignore_same_sender_hours`：火星回溯时间窗与同人重发豁免窗口。
+- `detection.phash_min_age_minutes`：严格 dHash 匹配默认需间隔至少 60 分钟，同时满足通用最小间隔。设为 0 时只用通用间隔。窗口内仍可通过向量召回并交给 Decision；边缘 dHash 复核、SHA-256 和 URL 匹配沿用通用间隔。
+- 多图消息只有在每张图都能按 dHash 一一匹配到同一条历史消息时，才会进入 dHash 查重结果。顺序不限，缺少任一张图的 dHash 时跳过该路径。SHA-256、URL 和向量仍独立匹配。
 - `detection.vector_threshold` / `cross_lang_vector_threshold` / `extra_announcement_keywords`：同语种向量召回阈值（默认 `0.66`）、跨语种低门槛召回阈值（默认 `0.52`）及可选自定义公告关键词（命中中/日/英公告词时自动放行海报图与短公告入向量）。
 - `detection.image_wait_seconds`：新图实时等待宿主 VLM 描述的最长秒数（默认 `15.0`），超窗自动转为后台懒补录。
 - `decision.provider` / `api_base` / `api_key` / `model`：切换 Decision 精判后端，`api_base` 默认留空以自动匹配所选 provider 的官方端点；`api_key` 支持直填或 `env:环境变量名`（留空自动读取对应环境变量）。
