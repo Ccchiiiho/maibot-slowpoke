@@ -35,6 +35,7 @@ class MarsFactCard:
     current_summary: str
     origin_summary: str
     same_sender: bool = False
+    is_question: bool = False
 
 
 @dataclass
@@ -67,6 +68,8 @@ def _sanitize_roast(text: str, max_chars: int = 180) -> str:
 
 def build_template_fallback(fact: MarsFactCard) -> str:
     elapsed = format_elapsed_zh(fact.elapsed_seconds)
+    if fact.is_question:
+        return f"这事群里{elapsed}就聊过啦。"
     who = "你自己" if fact.same_sender else (fact.origin_sender or "群友")
     return f"火星救援一下，这条 {elapsed}{who} 就已经在群里发过啦。"
 
@@ -162,6 +165,11 @@ class MarsRoaster:
             "当前内容摘要": fact.current_summary[:360],
             "历史原消息摘要": fact.origin_summary[:360],
         }
+        if fact.is_question:
+            card.pop("最早发过的人")
+            card.pop("距离最早发过")
+            card["火星原因"] = f"群里{elapsed}已讨论过。只能说讨论时间，不推断官宣日期或发言人。"
+            persona_lines.append("请自然回答对方的问题，不要说对方搬运过消息。")
         user_prompt = "火星事实卡片：\n" + json.dumps(card, ensure_ascii=False, indent=2) + "\n\n直接给出你的吐槽："
 
         return [
@@ -199,11 +207,16 @@ class MarsRoaster:
             )
 
     @staticmethod
-    def _extract_roast_text(result: Any) -> str:
-        if isinstance(result, dict) and result.get("success", True):
-            raw_text = str(result.get("response") or result.get("content") or result.get("text") or "")
-            return _sanitize_roast(raw_text)
+    def extract_raw_text(result: Any) -> str:
+        data = _unwrap_capability_dict(result)
+        if data and data.get("success", True):
+            return str(data.get("response") or data.get("content") or data.get("text") or "").strip()
         return ""
+
+    @staticmethod
+    def _extract_roast_text(result: Any) -> str:
+        raw_text = MarsRoaster.extract_raw_text(result)
+        return _sanitize_roast(raw_text) if raw_text else ""
 
     async def generate(self, ctx: Any, cfg: RoastSection, fact: MarsFactCard, logger: Any = None) -> str:
         """使用独立配置模型生成人设火星吐槽；失败时按配置静默或回退模板。"""

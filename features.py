@@ -249,6 +249,63 @@ def hamming_distance_hex(h1: str, h2: str) -> int:
 _UI_CHROME_PAREN_RE = re.compile(
     r"[（(][^（）()]{0,120}(?:状态栏|电量|信号|VPN|应用图标|个性签名|粉丝\d|关注\d|头像|关注按钮|\+关注|蓝标认证|黄色认证|三点菜单|齿轮图标)[^（）()]{0,120}[）)]"
 )
+_ANNOUNCEMENT_KEYWORD_RE = re.compile(
+    r"(?:"
+    r"动画化|動畫化|アニメ化|制作决定|製作決定|制作決定|放送决定|放送決定|上映决定|上映決定|"
+    r"剧场版|劇場版|第二季|第三季|第四季|第\d+季|[2-9]期|续篇|續篇|続編|续作|續作|"
+    r"定档|定檔|官宣|公开|公開|解禁|发表|発表|发售|発売|开播|開播|放送開始|放送开始|"
+    r"预告|預告|先导|先導|特报|特報|声优|聲優|キャスト|スタッフ|视觉图|視覺圖|ティザー|"
+    r"联动|聯動|コラボ|重制|重製|リメイク|新作|企划|企劃|プロジェクト|完结|完結|"
+    r"连载再开|連載再開|休刊|停更|跳票|延期|获奖|獲獎|新情报|新情報|速报|速報|"
+    r"\b(?:pv|cm|ova|oad|trailer|teaser|announced|announcement|adaptation|remake|season\s*\d+)\b"
+    r")",
+    re.I,
+)
+_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_TAG_PREFIX_STRIP_RE = re.compile(r"(?:配文[：:]|图内容[：:]|\[[^\[\]\n]{1,12}\]\s*)")
+
+
+def has_announcement_keyword(text: str, extra_keywords: Iterable[str] = ()) -> bool:
+    """检测正文或图转文中是否包含中/日/英资讯公告强关键词（先剥离 URL 防误命中）。"""
+    raw = _URL_RE.sub(" ", str(text or "")).strip()
+    if not raw:
+        return False
+    if _ANNOUNCEMENT_KEYWORD_RE.search(raw):
+        return True
+    low = raw.lower()
+    for kw in extra_keywords:
+        cleaned = str(kw or "").strip().lower()
+        if cleaned and cleaned in low:
+            return True
+    return False
+
+
+def detect_script_profile(text: str) -> str:
+    """轻量识别消息主体语种轮廓（zh / ja / en / ko / other），用于跨语种向量门槛放宽。"""
+    cleaned = _TAG_PREFIX_STRIP_RE.sub(" ", _URL_RE.sub(" ", strip_at_mentions(str(text or ""))))
+    kana = len(_KANA_RE.findall(cleaned))
+    han = len(_HAN_RE.findall(cleaned))
+    latin = len(_LATIN_RE.findall(cleaned))
+    hangul = len(_HANGUL_RE.findall(cleaned))
+    if kana >= 3 and kana / max(1, kana + han) >= 0.20:
+        return "ja"
+    if hangul >= 3:
+        return "ko"
+    if latin >= 12 and latin >= han * 2:
+        return "en"
+    if han >= 4:
+        return "zh"
+    return "other"
+
+
+def is_cross_language_pair(text_a: str, text_b: str) -> bool:
+    """判断两段内容是否属于可跨语种比对的不同语言（如日文原版 ↔ 中文搬运、英文官推 ↔ 中文快讯）。"""
+    pa = detect_script_profile(text_a)
+    pb = detect_script_profile(text_b)
+    return pa != pb and pa in {"zh", "ja", "en", "ko"} and pb in {"zh", "ja", "en", "ko"}
 _UI_CHROME_FOOTER_LINE_RE = re.compile(
     r"^(?:图中二维码与链接仅作画面内容呈现|待确认[：:]|底部为系统导航|整体为纯文字|配图部分[：:]|底部显示转发\d).*$"
 )
@@ -300,19 +357,23 @@ def build_semantic_index_text(
     min_text_length: int = 12,
     min_image_description_length: int = 15,
     max_chars: int = 1200,
+    extra_announcement_keywords: Iterable[str] = (),
 ) -> str:
     """组装供 Embedding 粗召回使用的语义文本（同时兼容标准 MaiBot 图转文与带【分类】标签的图转文）。
 
     规则：
-    - 若图片描述带 `【分类】` 标签且命中 `skip_categories`（如 插图/COS/壁纸/梗图/照片/动画），则跳过向量索引；
-    - 标准 MaiBot 默认无标签描述或其他分类，先轻量剥离截图 UI 壳子再保留最长 800 字正文入向量索引。
+    - 若正文或图转文命中中/日/英资讯公告关键词（如 动画化 / アニメ化 / 制作决定 / 定档 等），
+      则连带放行配图（含海报/插图）一起入向量索引，并将短公告纯文本门槛放宽至 6 字；
+    - 普通非公告消息中，命中 `skip_categories`（如 插图/COS/壁纸/梗图/照片/动画）的图片跳过向量索引；
+    - 其余描述轻量剥离截图 UI 壳子后保留最长 800 字正文入向量索引。
     """
     excluded_cats = {str(c or "").strip().lower() for c in skip_categories if str(c or "").strip()}
+    extra_kw = tuple(str(k).strip() for k in extra_announcement_keywords if str(k).strip())
     cleaned_text = strip_at_mentions(plain_text)
     if is_filler_text(cleaned_text):
         cleaned_text = ""
 
-    img_parts: list[str] = []
+    valid_images: list[tuple[str, str]] = []
     for item in image_digests:
         if isinstance(item, dict):
             if item.get("is_banned") or item.get("is_refused"):
@@ -324,10 +385,16 @@ def build_semantic_index_text(
                 continue
             cat = str(getattr(item, "category", "") or "").strip()
             desc = str(getattr(item, "body_description", "") or getattr(item, "description", "") or "").strip()
+        if len(desc) >= min_image_description_length:
+            valid_images.append((cat, desc))
 
-        if cat and cat.lower() in excluded_cats:
-            continue
-        if len(desc) < min_image_description_length:
+    announcement_hit = has_announcement_keyword(cleaned_text, extra_kw) or any(
+        has_announcement_keyword(desc, extra_kw) for _, desc in valid_images
+    )
+
+    img_parts: list[str] = []
+    for cat, desc in valid_images:
+        if not announcement_hit and cat and cat.lower() in excluded_cats:
             continue
         core_desc = strip_ui_chrome_for_embedding(desc)
         prefix = f"[{cat}] " if cat else ""
@@ -340,9 +407,10 @@ def build_semantic_index_text(
         pieces.append("图内容：" + "；".join(img_parts[:2]))
         return " | ".join(pieces)[:max_chars]
 
-    # 纯文本：去掉裸 URL 后仍需满足长度门槛，避免短水群污染向量索引
+    # 纯文本：去掉裸 URL 后仍需满足长度门槛；命中公告关键词时放宽至 6 字（避免漏掉短官宣）
     text_no_url = _WHITESPACE_RE.sub(" ", _URL_RE.sub("", cleaned_text)).strip()
-    if len(text_no_url) < min_text_length:
+    effective_min_len = min(min_text_length, 6) if announcement_hit else min_text_length
+    if len(text_no_url) < effective_min_len:
         return ""
     return cleaned_text[:max_chars]
 
@@ -423,6 +491,8 @@ def format_elapsed_zh(seconds: float) -> str:
         return f"{hours} 小时前" if rem_min < 15 else f"{hours} 小时 {rem_min} 分钟前"
     days = hours // 24
     rem_hours = hours % 24
+    if 170 <= days <= 195:
+        return "约半年前"
     if days < 7 and rem_hours >= 3:
         return f"{days} 天 {rem_hours} 小时前"
     return f"{days} 天前"

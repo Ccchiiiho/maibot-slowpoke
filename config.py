@@ -44,6 +44,14 @@ class DetectionSection(PluginConfigBase):
 
     __ui_label__ = "检测与召回"
 
+    verification_enabled: bool = Field(default=True, description="识别后知后觉的公开事件提问，由 Planner 自主选择工具核实")
+    verification_prompt: str = Field(
+        default="结合本轮群聊辨认所指事件，自主选择当前可用的检索工具核实。优先查原始公告或有明确日期的可靠报道，区分首次公布、后续进展和实际发生日期。确有旧消息时自然回应，附可核实的时间或出处，不挖苦。",
+        description="核查指引，适用于 Planner 及有联网证据的静默旁路",
+    )
+    verification_min_days: int = Field(default=7, ge=1, le=3650, description="公开证据至少早于当前消息多少天才提醒")
+    verification_proactive: bool = Field(default=True, description="非静默群未进入 Planner 时允许主动请求核查一次")
+    verification_web_fallback: bool = Field(default=True, description="静默群可尝试宿主联网搜索，未配置或证据不足则跳过")
     min_age_minutes: float = Field(
         default=30.0,
         ge=1.0,
@@ -104,7 +112,13 @@ class DetectionSection(PluginConfigBase):
         default=0.66,
         ge=0.50,
         le=0.98,
-        description="向量余弦相似度达到该阈值才送交 Decision 精判",
+        description="同语种普通消息的向量余弦相似度最低阈值（达到后送交 Decision 精判）",
+    )
+    cross_lang_vector_threshold: float = Field(
+        default=0.52,
+        ge=0.35,
+        le=0.90,
+        description="跨语种（如日/英原文↔中文搬运）时的向量粗召回最低阈值；设为 ≥ vector_threshold 表示不放宽",
     )
     vector_top_k: int = Field(
         default=3,
@@ -120,7 +134,11 @@ class DetectionSection(PluginConfigBase):
     )
     skip_vector_image_categories: list[str] = Field(
         default_factory=lambda: ["插图", "COS", "壁纸", "梗图", "照片", "动画", "不确定"],
-        description="若宿主图转文带【分类】标签且命中本列表，则跳过文本向量召回（仅保留 SHA-256 / dHash 防误报）；无标签描述默认允许入向量",
+        description="若宿主图转文带【分类】标签且命中本列表，则跳过文本向量召回（仅保留 SHA-256 / dHash 防误报）；命中资讯公告关键词时会自动放行配图入向量",
+    )
+    extra_announcement_keywords: list[str] = Field(
+        default_factory=list,
+        description="可选：追加自定义资讯/公告关键词（与内置中/日/英公告词合并，命中时放行配图与短公告入向量并放宽跨语种召回）",
     )
 
 
@@ -173,6 +191,7 @@ class RoastSection(PluginConfigBase):
 
     __ui_label__ = "人设吐槽"
 
+    planner_first: bool = Field(default=True, description="优先交给主回复，静默或未回复时旁路兜底")
     model_name: str = Field(
         default="",
         description="可选：指定生成火星吐槽的具体模型名（在模型目录中定义）；留空则使用下方 task_name",

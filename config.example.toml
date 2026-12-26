@@ -15,6 +15,11 @@ blacklist_groups = []
 respect_zero_frequency = false
 
 [detection]
+verification_enabled = true
+verification_prompt = "结合本轮群聊辨认所指事件，自主选择当前可用的检索工具核实。优先查原始公告或有明确日期的可靠报道，区分首次公布、后续进展和实际发生日期。确有旧消息时自然回应，附可核实的时间或出处，不挖苦。"
+verification_min_days = 7
+verification_proactive = true
+verification_web_fallback = true
 min_age_minutes = 30.0
 max_age_days = 14.0
 max_records_per_session = 3000
@@ -29,10 +34,12 @@ phash_review_distance = 10
 enable_vector_match = true
 embedding_task = "embedding"
 vector_threshold = 0.66
+cross_lang_vector_threshold = 0.52
 vector_top_k = 3
 image_wait_seconds = 15.0
-# 若你的 VLM 识图提示词带【分类】标签，命中以下分类的图片只走哈希查重、不进文本向量
+# 若你的 VLM 识图提示词带【分类】标签，命中以下分类的图片只走哈希查重、不进文本向量（命中公告关键词会自动放行）
 skip_vector_image_categories = ["插图", "COS", "壁纸", "梗图", "照片", "动画", "不确定"]
+extra_announcement_keywords = []
 
 [decision]
 enabled = true
@@ -49,6 +56,7 @@ min_confidence = 0.80
 verify_deterministic_hits = false
 
 [roast]
+planner_first = true
 # 留空时默认走 task_name（如 fast_model / utils），绝不占用主 replyer 模型；
 # 也可直接填入模型目录中的具体轻量模型名称
 model_name = ""

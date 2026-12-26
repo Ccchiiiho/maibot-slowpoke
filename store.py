@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Iterable, Optional, Sequence
 
+from .native_memory import fingerprint
 from .features import dot_normalized, hamming_distance_hex, unpack_vector
 
 try:
@@ -111,6 +112,7 @@ class MarsStore:
                 image_categories_json TEXT NOT NULL DEFAULT '[]',
                 embedding BLOB,
                 embedding_dim INTEGER NOT NULL DEFAULT 0,
+                protection_only INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(session_id, message_id)
             );
             CREATE INDEX IF NOT EXISTS idx_mars_entries_session_ts
@@ -147,6 +149,9 @@ class MarsStore:
             );
             """
         )
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(mars_entries)").fetchall()}
+        if "protection_only" not in cols:
+            conn.execute("ALTER TABLE mars_entries ADD COLUMN protection_only INTEGER NOT NULL DEFAULT 0")
         conn.commit()
         self._conn = conn
         return conn
@@ -278,6 +283,7 @@ class MarsStore:
                 JOIN mars_entries e ON e.id = u.entry_id
                 WHERE u.session_id = ?
                   AND e.session_id = ?
+                  AND e.protection_only = 0
                   AND u.norm_url IN ({placeholders})
                   AND u.timestamp >= ?
                   AND u.timestamp <= ?
@@ -329,6 +335,7 @@ class MarsStore:
                 JOIN mars_entries e ON e.id = h.entry_id
                 WHERE h.session_id = ?
                   AND e.session_id = ?
+                  AND e.protection_only = 0
                   AND h.image_hash IN ({placeholders})
                   AND h.timestamp >= ?
                   AND h.timestamp <= ?
@@ -373,6 +380,7 @@ class MarsStore:
                 SELECT id, sender_id, timestamp, image_phashes_json
                 FROM mars_entries
                 WHERE session_id = ?
+                  AND protection_only = 0
                   AND timestamp >= ?
                   AND timestamp <= ?
                   AND message_id != ?
@@ -410,6 +418,86 @@ class MarsStore:
             return None
         return _row_to_entry(full_row), best_dist
 
+    def recent_summaries(self, sid: str, start: float, end: float, mid: str) -> list[str]:
+        """补足活跃群中已超出宿主最近消息条数的资讯，只取已有摘要。"""
+        return [summary for _, summary in self.recent_dated_summaries(sid, start, end, mid)]
+
+    def recent_dated_summaries(self, sid: str, start: float, end: float, mid: str) -> list[tuple[float, str]]:
+        """返回同群滚动窗口内的 (timestamp, summary_text) 列表，用于计算剩余 24h 跟问冷却时间。"""
+        with self._lock:
+            rows = self._ensure_conn().execute(
+                "SELECT timestamp, summary_text FROM mars_entries WHERE session_id=? AND protection_only=0 "
+                "AND timestamp>? AND timestamp<=? AND message_id<>? AND summary_text<>'' ORDER BY timestamp",
+                (sid, start, end, mid),
+            )
+            return [(float(row[0]), str(row[1])) for row in rows]
+
+    def has_recent_vectors(self, sid: str, start: float, end: float, mid: str) -> bool:
+        """检查同群指定滚动窗口内是否存在带向量的近期事件记录。"""
+        if not sid or end < start:
+            return False
+        with self._lock:
+            row = self._ensure_conn().execute(
+                "SELECT 1 FROM mars_entries WHERE session_id=? AND protection_only=0 AND timestamp>=? AND timestamp<=? "
+                "AND message_id<>? AND embedding IS NOT NULL AND embedding_dim>0 LIMIT 1",
+                (sid, float(start), float(end), mid),
+            ).fetchone()
+            return row is not None
+
+    def _offline_archive(self) -> sqlite3.Connection:
+        """只供旧版离线导入工具显式调用。群聊运行时不建表、不读写归档。"""
+        conn = self._ensure_conn()
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS mars_news (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, group_id TEXT NOT NULL,
+                message_id TEXT NOT NULL, sender_id TEXT, sender_name TEXT, timestamp REAL NOT NULL,
+                summary_text TEXT NOT NULL, urls_json TEXT, image_hashes_json TEXT, image_phashes_json TEXT,
+                image_categories_json TEXT, embedding BLOB, embedding_dim INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL, work TEXT, season TEXT, event_type TEXT NOT NULL,
+                confidence REAL NOT NULL, model TEXT NOT NULL,
+                UNIQUE(session_id, message_id), UNIQUE(session_id, fingerprint)
+            );
+            CREATE INDEX IF NOT EXISTS idx_news_time ON mars_news(session_id,timestamp);
+        """)
+        return conn
+
+    def count_news(self, sid: str) -> int:
+        with self._lock:
+            return self._offline_archive().execute(
+                "SELECT COUNT(*) FROM mars_news WHERE session_id=?", (sid,)).fetchone()[0]
+
+    def known_news(self, sid: str, key: str) -> bool:
+        with self._lock:
+            return self._offline_archive().execute(
+                "SELECT 1 FROM mars_news WHERE session_id=? AND fingerprint=?", (sid, key)).fetchone() is not None
+
+    def save_news(self, entry: MarsEntry, label: str, confidence: float, blob: bytes | None,
+                  *, group_id: str = "", model: str = "embedding") -> bool:
+        text = entry.summary_text
+        key = fingerprint(text)
+        with self._lock:
+            conn = self._offline_archive()
+            with conn:
+                cursor = conn.execute("""
+                    INSERT INTO mars_news(session_id, group_id, message_id, sender_id, sender_name,
+                        timestamp, summary_text, urls_json, image_hashes_json, image_phashes_json,
+                        image_categories_json, embedding, embedding_dim, fingerprint, work, season,
+                        event_type, confidence, model)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(session_id,fingerprint) DO UPDATE SET
+                        group_id=CASE WHEN excluded.group_id != '' THEN excluded.group_id ELSE mars_news.group_id END,
+                        timestamp=excluded.timestamp, message_id=excluded.message_id,
+                        sender_id=excluded.sender_id, sender_name=excluded.sender_name,
+                        urls_json=excluded.urls_json, image_hashes_json=excluded.image_hashes_json,
+                        image_phashes_json=excluded.image_phashes_json, image_categories_json=excluded.image_categories_json
+                    WHERE excluded.timestamp < mars_news.timestamp
+                    ON CONFLICT(session_id,message_id) DO NOTHING
+                """, (entry.session_id, group_id, entry.message_id, entry.sender_id, entry.sender_name,
+                      entry.timestamp, text, json.dumps(entry.urls), json.dumps(entry.image_hashes),
+                      json.dumps(entry.image_phashes), json.dumps(entry.image_categories),
+                      blob, len(blob)//4 if blob else 0, key, "", "", label, confidence, model))
+                return bool(cursor.rowcount)
+
     def find_by_vector(
         self,
         session_id: str,
@@ -433,6 +521,7 @@ class MarsStore:
                 SELECT id, sender_id, timestamp, embedding
                 FROM mars_entries
                 WHERE session_id = ?
+                  AND protection_only = 0
                   AND timestamp >= ?
                   AND timestamp <= ?
                   AND message_id != ?
@@ -523,6 +612,7 @@ class MarsStore:
                 SELECT *
                 FROM mars_entries
                 WHERE session_id = ?
+                  AND protection_only = 0
                   AND timestamp >= ?
                   AND image_hashes_json != '[]'
                   AND embedding IS NULL
@@ -551,11 +641,12 @@ class MarsStore:
             conn = self._ensure_conn()
             try:
                 existing = conn.execute(
-                    "SELECT urls_json, image_categories_json FROM mars_entries WHERE id = ? AND session_id = ?",
+                    "SELECT urls_json, image_categories_json, protection_only FROM mars_entries WHERE id = ? AND session_id = ?",
                     (int(entry_id), session_id),
                 ).fetchone()
                 if existing is None:
                     return False
+                is_prot_only = bool(int(existing["protection_only"] or 0))
                 merged_urls = list(dict.fromkeys([*_decode_str_tuple(existing["urls_json"]), *clean_urls]))
                 merged_cats = clean_cats or list(_decode_str_tuple(existing["image_categories_json"]))
                 conn.execute(
@@ -580,14 +671,15 @@ class MarsStore:
                         session_id,
                     ),
                 )
-                for u in clean_urls:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO mars_url_index (session_id, norm_url, entry_id, timestamp)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (session_id, u, int(entry_id), float(timestamp)),
-                    )
+                if not is_prot_only:
+                    for u in clean_urls:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO mars_url_index (session_id, norm_url, entry_id, timestamp)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (session_id, u, int(entry_id), float(timestamp)),
+                        )
                 conn.commit()
                 return True
             except Exception:

@@ -41,8 +41,11 @@ from _slowpoke_test_pkg.decision_client import (  # noqa: E402
 from _slowpoke_test_pkg.features import (  # noqa: E402
     build_display_summary,
     build_semantic_index_text,
+    detect_script_profile,
     extract_normalized_urls,
     hamming_distance_hex,
+    has_announcement_keyword,
+    is_cross_language_pair,
     is_mars_command,
     looks_like_command,
     normalize_url,
@@ -246,6 +249,9 @@ def _make_mock_decision_client(
     best_candidate: str = "c1",
     status_code: int = 200,
     captured: list[dict[str, Any]] | None = None,
+    intent_choice: str | None = None,
+    intent_router: Any = None,
+    matched_event_router: Any = None,
 ) -> MarsDecisionClient:
     rest = (1.0 - prob) / 4.0
     probs = {
@@ -256,15 +262,40 @@ def _make_mock_decision_client(
         "unrelated": rest,
     }
     probs[choice] = prob
+    intent_opts = ("verify", "recent_followup", "new_update", "other_skip")
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = request.read().decode("utf-8")
+        import json
+        parsed_body = json.loads(body)
         if captured is not None:
-            import json
-
-            captured.append({"url": str(request.url), "headers": dict(request.headers), "body": json.loads(body)})
+            captured.append({"url": str(request.url), "headers": dict(request.headers), "body": parsed_body})
         if status_code != 200:
             return httpx.Response(status_code, json={"error": "rate_limited"})
+        if "intent" in parsed_body["questions"]:
+            if callable(intent_router):
+                i_choice, i_prob = intent_router(json.loads(parsed_body["input"]))
+            elif intent_choice is not None:
+                i_choice, i_prob = intent_choice, prob
+            elif prob > 0.5:
+                i_choice, i_prob = "verify", prob
+            else:
+                i_choice, i_prob = "other_skip", 1.0 - prob
+            i_rest = (1.0 - i_prob) / 3.0
+            i_probs = {k: i_rest for k in intent_opts}
+            i_probs[i_choice] = i_prob
+            intent_answers: dict[str, Any] = {
+                "intent": {"type": "choice", "choice": i_choice, "probabilities": i_probs},
+            }
+            if "matched_event" in parsed_body["questions"] and callable(matched_event_router):
+                me_choice = matched_event_router(json.loads(parsed_body["input"]))
+                if me_choice:
+                    intent_answers["matched_event"] = {
+                        "type": "choice",
+                        "choice": me_choice,
+                        "probabilities": {me_choice: 0.9},
+                    }
+            return httpx.Response(200, json={"answers": intent_answers})
         answers: dict[str, Any] = {
             "mars": {"type": "choice", "choice": choice, "probabilities": probs}
         }
@@ -307,6 +338,8 @@ class TestStandaloneFeaturesAndManifest(unittest.TestCase):
         self.assertTrue(icon_path.is_file())
         caps = set(manifest["capabilities"])
         self.assertNotIn("api.call", caps)
+        self.assertTrue({"web.search", "maisaka.proactive.trigger"} <= caps)
+        self.assertNotIn("message.get_by_time_in_chat", caps)
         self.assertTrue(
             {"database.get", "image.get_by_hash", "llm.embed", "llm.generate", "personality.get_current", "send.text"}
             <= caps
@@ -380,6 +413,49 @@ class TestStandaloneFeaturesAndManifest(unittest.TestCase):
             cfg.detection.skip_vector_image_categories,
         )
         self.assertEqual(s_anim, "")
+
+    def test_cross_language_and_announcement_keyword_indexing(self) -> None:
+        cfg = MarsDetectorConfig()
+        self.assertEqual(detect_script_profile("TVアニメ『葬送のフリーレン』第2期放送決定！"), "ja")
+        self.assertEqual(detect_script_profile("《葬送的芙莉莲》第二季官宣明年一月开播"), "zh")
+        # 中文资讯中夹带少量日文人名/气泡假名（如 はいむらきよたか）仍应识别为中文，确保与纯日文官推构成跨语种对
+        self.assertEqual(
+            detect_script_profile(
+                "电视动画《某科学的超电磁炮》公开第四季最新影像，定标题为《某科学的超电磁炮F》。"
+                "原作：鎌池和馬＋冬川基；角色原案：はいむらきよたか；导演：长井龙雪；制作：J.C.STAFF；佐天泪子：伊藤かな恵。"
+            ),
+            "zh",
+        )
+        self.assertEqual(detect_script_profile("Season 2 anime adaptation officially announced for 2027"), "en")
+        self.assertTrue(
+            is_cross_language_pair(
+                "TVアニメ『葬送のフリーレン』第2期放送決定！",
+                "《葬送的芙莉莲》第二季官宣明年一月开播",
+            )
+        )
+        self.assertFalse(
+            is_cross_language_pair(
+                "《葬送的芙莉莲》第二季定档",
+                "《葬送的芙莉莲》新视觉图公开",
+            )
+        )
+        self.assertTrue(has_announcement_keyword("新作アニメ化決定！"))
+        self.assertTrue(has_announcement_keyword("二期制作决定"))
+        self.assertTrue(has_announcement_keyword("某手游大版本更新", extra_keywords=["大版本更新"]))
+        self.assertFalse(has_announcement_keyword("https://example.com/season2/pv 哈哈不错"))
+
+        # 命中公告关键词时：即使配图是【插图】主视觉海报，也连带文字与图转文一起入向量
+        sem_poster = build_semantic_index_text(
+            "アニメ化決定！",
+            [{"category": "插图", "body_description": "动画化主视觉海报，少女立于星空之下，标题写着某轻小说2027年播出"}],
+            cfg.detection.skip_vector_image_categories,
+        )
+        self.assertIn("动画化主视觉海报", sem_poster)
+        self.assertIn("アニメ化決定", sem_poster)
+
+        # 命中公告关键词的短纯文本（8字 < 12）也放行入向量
+        sem_short = build_semantic_index_text("某作品二期动画化决定", [], cfg.detection.skip_vector_image_categories)
+        self.assertEqual(sem_short, "某作品二期动画化决定")
 
     def test_command_matching_and_decision_endpoint_helpers(self) -> None:
         self.assertTrue(is_mars_command("/火星救援"))
@@ -550,6 +626,366 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_public_question_planner_chooses_tools_once(self) -> None:
+        import json
+        from unittest.mock import AsyncMock
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.detection.verification_prompt = "只采信有日期的原始公告"
+            now = time.time()
+            ctx = _FakeNativeCtx(self._tmp)
+            ctx.call_capability = AsyncMock(return_value={"messages": [
+                _make_group_msg(message_id="p", text="在补超炮", timestamp=now-20),
+                _make_group_msg(session_id="elsewhere", text="其他群内容", timestamp=now-10),
+            ]})
+            captured = []
+            p = self._build_plugin(ctx, cfg, _make_mock_decision_client(captured=captured))
+            try:
+                text = "这部居然都出第四季了？"
+                msg = _make_group_msg(message_id="question", timestamp=now, text=text)
+                task = p._dispatch(msg)
+                tools = [{"name": "reply"}, {"name": "some_new_search_tool"}]
+                params = dict(session_id="s_group_1", items=[{"parts": [{"text": text}]}], tool_definitions=tools)
+                res = await p.on_planner_before_request(**params)
+                await asyncio.wait_for(task, 2)
+                self.assertIn("只采信有日期的原始公告", str(res))
+                self.assertIn("不能据此认定旧闻", str(res))
+                self.assertEqual(res["modified_kwargs"]["tool_definitions"], tools)
+                self.assertEqual(p._stats["proactive_checks"], 0)
+                self.assertEqual(await p.on_planner_before_request(**params), {})
+                self.assertEqual(json.loads(captured[0]["body"]["input"])["context"], ["在补超炮"])
+                self.assertEqual([x.args[0] for x in ctx.call_capability.await_args_list], ["message.get_recent"])
+                self.assertFalse(ctx.llm_embed_calls or ctx.llm_generate_calls or ctx.sent_hybrids)
+            finally:
+                await p.on_unload()
+        asyncio.run(run())
+
+    def test_public_question_without_planner_and_non_questions(self) -> None:
+        from unittest.mock import AsyncMock
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            ctx = _FakeNativeCtx(self._tmp)
+            ctx.call_capability = AsyncMock(return_value={"success": True, "messages": []})
+            p = self._build_plugin(ctx, cfg, _make_mock_decision_client())
+            try:
+                await p.on_receive_after_process(message=_make_group_msg(
+                    text="居然已经取消了这条芯片出口限制？", timestamp=time.time()))
+                await asyncio.wait_for(asyncio.gather(*list(p._bg_tasks)), 6)
+                self.assertEqual(p._stats["proactive_checks"], 1)
+                call = ctx.call_capability.await_args_list[-1]
+                self.assertEqual(call.args[0], "maisaka.proactive.trigger")
+                self.assertEqual(call.kwargs["stream_id"], "s_group_1")
+                self.assertIn("自主选择", call.kwargs["intent"])
+                ctx.call_capability.reset_mock()
+                for i, text in enumerate(["今天吃什么？", "超炮第四季什么时候开播？", "这次怎么又延期了？"]):
+                    await p.process_group_message(_make_group_msg(session_id="other", message_id=str(i), text=text))
+                ctx.call_capability.assert_not_awaited()
+                self.assertEqual(p._stats["intent_checks"], 1)
+                self.assertFalse(ctx.sent_hybrids)
+                tables = {r[0] for r in p._ensure_store()._ensure_conn().execute("SELECT name FROM sqlite_master")}
+                self.assertNotIn("mars_news", tables)
+                self.assertNotIn("mars_news_fts", tables)
+            finally:
+                await p.on_unload()
+        asyncio.run(run())
+
+    def test_planner_already_replied_while_decision_pending(self) -> None:
+        from unittest.mock import AsyncMock
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            ctx = _FakeNativeCtx(self._tmp)
+            ctx.call_capability = AsyncMock(return_value={"messages": []})
+            p = self._build_plugin(ctx, cfg, _make_mock_decision_client())
+            try:
+                msg = _make_group_msg(message_id="q", text="超炮居然都出第四季了？", timestamp=time.time())
+                task = p._dispatch(msg)
+                await p.on_delivery(message=msg, reply_message_id="q", sent=True)
+                await asyncio.wait_for(task, 2)
+                self.assertEqual([call.args[0] for call in ctx.call_capability.await_args_list], ["message.get_recent"])
+                self.assertFalse(ctx.sent_hybrids)
+            finally:
+                await p.on_unload()
+        asyncio.run(run())
+
+    def test_public_question_decision_skips_ambiguous_and_jokes(self) -> None:
+        from unittest.mock import AsyncMock
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            ctx = _FakeNativeCtx(self._tmp)
+            ctx.call_capability = AsyncMock(return_value={"messages": []})
+            p = self._build_plugin(ctx, cfg, _make_mock_decision_client(prob=.12))
+            try:
+                await p.process_group_message(_make_group_msg(text="我才知道这东西居然也能飞？"))
+                self.assertEqual(p._stats["intent_checks"], 1)
+                self.assertEqual(ctx.call_capability.await_count, 1)
+                self.assertFalse(ctx.sent_hybrids or ctx.llm_generate_calls)
+            finally:
+                await p.on_unload()
+        asyncio.run(run())
+
+    def test_silent_verification_requires_real_dated_evidence(self) -> None:
+        import json
+        from unittest.mock import AsyncMock
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            now = time.time()
+            quote = "官方宣布科幻小说星海已经确定动画化"
+            for name in ("disabled", "new", "missing", "fabricated", "confirmed", "quiet", "observe"):
+                cfg.scope.respect_zero_frequency = name == "quiet"
+                cfg.roast.observe_only = name == "observe"
+                ctx = _FakeNativeCtx(self._tmp, frequency_adjust={"s_group_1": 0})
+                hit = {"title": "正式公告", "snippet": quote, "url": "https://example.org/news"}
+                if name != "missing":
+                    hit["published_at"] = time.strftime("%Y-%m-%d", time.localtime(now if name == "new" else now-180*86400))
+                async def cap(method, **kwargs):
+                    if method == "message.get_recent":
+                        return {"messages": []}
+                    self.assertEqual(method, "web.search")
+                    if name == "disabled":
+                        raise RuntimeError("统一联网功能未启用")
+                    return {"success": True, "result": {"results": [hit]}}
+                ctx.call_capability = AsyncMock(side_effect=cap)
+                ctx.llm.generate = AsyncMock(return_value={"response": json.dumps({
+                    "verified": True, "source": 1, "quote": "捏造的完全不同的新闻内容" if name == "fabricated" else quote})})
+                p = self._build_plugin(ctx, cfg, _make_mock_decision_client())
+                try:
+                    await p.process_group_message(_make_group_msg(text="星海居然都动画化了？", timestamp=now))
+                    self.assertEqual(len(ctx.sent_hybrids), int(name == "confirmed"), name)
+                    self.assertNotIn("maisaka.proactive.trigger", str(ctx.call_capability.await_args_list))
+                    if name == "confirmed":
+                        self.assertIn("大概 6 个月前就有消息啦", str(ctx.sent_hybrids))
+                        self.assertNotIn(hit["published_at"], str(ctx.sent_hybrids))
+                        self.assertIn(hit["url"], str(ctx.sent_hybrids))
+                    if name not in {"confirmed", "fabricated"}:
+                        ctx.llm.generate.assert_not_awaited()
+                    if name in {"quiet", "observe"}:
+                        ctx.call_capability.assert_not_awaited()
+                finally:
+                    await p.on_unload()
+        asyncio.run(run())
+
+    def test_late_news_after_ordinary_reply(self) -> None:
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            ctx = _FakeNativeCtx(self._tmp)
+            plugin = self._build_plugin(ctx, cfg)
+            try:
+                text = "这都有二期了？ https://www.bilibili.com/video/BV1ab411c7mD"
+                now = time.time()
+                await plugin.process_group_message(_make_group_msg(
+                    message_id="first", text=text, timestamp=now-7200))
+                msg = _make_group_msg(message_id="ask", sender_id="u2", text=text, timestamp=now)
+                task = plugin._dispatch(msg)
+                await plugin.on_delivery(message=msg, reply_message_id="ask", sent=True)
+                self.assertFalse(plugin._group_last_roast)
+                await asyncio.wait_for(task, 2)
+                self.assertEqual(len(ctx.sent_hybrids), 1)
+            finally:
+                await plugin.on_unload()
+        asyncio.run(run())
+
+    def test_news_followup_cooldown(self) -> None:
+        from unittest.mock import AsyncMock
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            now = time.time()
+            for name, question, age, sid, skip in (
+                ("surprise", "超炮居然出新PV了？", 540, "s_group_1", True),
+                ("overnight", "超炮居然出新PV了！", 23*3600, "s_group_1", True),
+                ("other_event", "超炮漫画居然完结了？", 15, "s_group_1", False),
+                ("expired", "超炮居然出新PV了？", 25*3600, "s_group_1", False),
+                ("other_group", "超炮居然出新PV了？", 15, "s_group_2", False),
+            ):
+                ctx = _FakeNativeCtx(self._tmp)
+                ctx.call_capability = AsyncMock(return_value={"messages": [
+                    _make_group_msg(session_id=sid, message_id="news", timestamp=now-age,
+                                    text="超炮第四季新 PV 公开！"),
+                    *[_make_group_msg(message_id=f"chat{i}", timestamp=now-50+i, text="好耶")
+                      for i in range(8) if age > 60],
+                ]})
+                captured = []
+                p = self._build_plugin(ctx, cfg, _make_mock_decision_client(captured=captured))
+                try:
+                    await p.process_group_message(_make_group_msg(
+                        message_id=name, timestamp=now, sender_id="u2", text=question))
+                    self.assertEqual(p._stats["skipped_cooldown"], int(skip), name)
+                    self.assertEqual(bool(captured), not skip, name)
+                    if skip:
+                        self.assertEqual([c.args[0] for c in ctx.call_capability.await_args_list], ["message.get_recent"])
+                        self.assertFalse(ctx.sent_hybrids or ctx.llm_embed_calls or ctx.llm_generate_calls)
+                finally:
+                    await p.on_unload()
+        asyncio.run(run())
+
+    def test_rumor_and_question_never_roast_from_group_history(self) -> None:
+        from unittest.mock import AsyncMock
+
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.scope.respect_zero_frequency = False
+            ctx = _FakeNativeCtx(self._tmp, embeddings={"超炮": [1., 0., 0., 0.]},
+                                 frequency_adjust={"s_group_1": 0})
+            ctx.call_capability = AsyncMock(return_value={"success": True, "messages": [], "results": []})
+            captured = []
+            p = self._build_plugin(
+                ctx,
+                cfg,
+                _make_mock_decision_client(
+                    captured=captured,
+                    intent_router=lambda data: (
+                        ("other_skip", 0.92) if "小道消息" in data["current"] else ("verify", 0.91)
+                    ),
+                ),
+            )
+            now = time.time()
+            try:
+                for mid, age, text in (
+                    ("pv", 18, "超炮第四季新 PV 公开了"),
+                    ("old", 72, "超炮剧场版制作决定，详情稍后公布"),
+                ):
+                    await p.process_group_message(_make_group_msg(
+                        message_id=mid, timestamp=now-age*3600, text=text), index_only=True)
+                self.assertEqual(len(ctx.llm_embed_calls), 2)
+                # 普通追问直接零调用跳过
+                await p.process_group_message(_make_group_msg(
+                    message_id="chat0", timestamp=now, sender_id="u2", text="超炮新pv出了？"))
+                ctx.call_capability.assert_not_awaited()
+                self.assertEqual(len(ctx.llm_embed_calls), 2)
+                # 不再靠专用小道正则拦截，由 Decision(other_skip) 过滤，不发起搜索、不吐槽、不入搬运库
+                await p.process_group_message(_make_group_msg(
+                    message_id="chat1", timestamp=now, sender_id="u2", text="小道消息说超炮剧场版居然定档了！"))
+                self.assertEqual([c.args[0] for c in ctx.call_capability.await_args_list], ["message.get_recent"])
+                self.assertEqual(len(captured), 1)
+                self.assertFalse(ctx.sent_hybrids or ctx.llm_generate_calls)
+                ctx.call_capability.reset_mock()
+                captured.clear()
+                # 最近聊天已刷屏，仍可从本群已有索引识别 18 小时前的资讯。
+                await p.process_group_message(_make_group_msg(
+                    message_id="follow", timestamp=now, sender_id="u2", text="超炮居然出新PV了！"))
+                self.assertEqual(p._stats["skipped_cooldown"], 1)
+                self.assertFalse(captured)
+                # 三天前有人说过，搜索无结果；即便向量完全一样也不能出警。
+                await p.process_group_message(_make_group_msg(
+                    message_id="query", timestamp=now, sender_id="u2", text="超炮剧场版居然制作决定了？"))
+                self.assertEqual([c.args[0] for c in ctx.call_capability.await_args_list],
+                                 ["message.get_recent", "message.get_recent", "web.search"])
+                self.assertEqual(len(captured), 1)
+                self.assertFalse(ctx.sent_hybrids or ctx.llm_generate_calls)
+            finally:
+                await p.on_unload()
+        asyncio.run(run())
+
+    def test_recent_image_question_without_long_term_memory(self) -> None:
+        import json
+        from unittest.mock import AsyncMock
+
+        async def run():
+            now = time.time()
+            image = "a" * 64
+            art = "b" * 64
+            ctx = _FakeNativeCtx(self._tmp, image_rows={image: {
+                "image_hash": image, "vlm_processed": True, "is_banned": False,
+                "description": "【截图】《星海》第二季制作决定，官方发布了预告片",
+            }, art: {
+                "image_hash": art, "vlm_processed": True, "is_banned": False,
+                "description": "【插图】《星海》女主角站在海边，背景是星空。",
+            }}, embeddings={"星海": [1., 0., 0., 0.]}, frequency_adjust={"s_group_1": 0})
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.scope.respect_zero_frequency = False
+            captured = []
+            plugin = self._build_plugin(ctx, cfg, _make_mock_decision_client(captured=captured))
+            ctx.call_capability = AsyncMock(return_value={"messages": [
+                _make_group_msg(message_id="pv", timestamp=now-5, image_items=[{"hash": image}]),
+            ]})
+            try:
+                await plugin.process_group_message(_make_group_msg(
+                    message_id="first", timestamp=now-3*86400, text="《星海》第二季制作决定，官方发布了预告片"))
+                await plugin.on_receive_after_process(message=_make_group_msg(
+                    message_id="ask", sender_id="u2", timestamp=now, text="啊？这居然都有了？"))
+                await asyncio.wait_for(asyncio.gather(*plugin._bg_tasks), 3)
+                self.assertFalse(ctx.sent_hybrids)
+                self.assertEqual(plugin._stats["skipped_cooldown"], 1)
+                self.assertEqual(plugin._stats["intent_checks"], 0)
+                # 只展示角色图时，仍允许用作品名消歧并核对旧消息。
+                ctx.call_capability.return_value = {"messages": [
+                    _make_group_msg(message_id="art", timestamp=now+10, image_items=[{"hash": art}]),
+                ]}
+                ctx.call_capability.reset_mock()
+                await plugin.on_receive_after_process(message=_make_group_msg(
+                    message_id="later", sender_id="u2", timestamp=now+15, text="这部居然出第二季了？"))
+                await asyncio.wait_for(asyncio.gather(*plugin._bg_tasks), 3)
+                self.assertIn("星海", str(json.loads(captured[-1]["body"]["input"])["context"]))
+                self.assertFalse(ctx.sent_hybrids)
+                self.assertEqual(ctx.call_capability.await_count, 1)
+                self.assertEqual(ctx.call_capability.await_args.args[0], "message.get_recent")
+            finally:
+                await plugin.on_unload()
+        asyncio.run(run())
+
+    def test_main_reply_and_group_fallback(self) -> None:
+        async def run():
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            ctx = _FakeNativeCtx(self._tmp)
+            plugin = self._build_plugin(ctx, cfg)
+            text = "快看 BV1ab411c7mD"
+            now = time.time()
+            try:
+                for sid in ("normal", "silent", "wait", "failed", "no_id"):
+                    await plugin.process_group_message(_make_group_msg(
+                        session_id=sid, message_id="orig", text=text, timestamp=now-7200))
+                    if sid == "silent":
+                        ctx.frequency_adjust[sid] = 0
+                    msg = _make_group_msg(session_id=sid, message_id="new", sender_id="u2", text=text, timestamp=now)
+                    before = len(ctx.sent_hybrids)
+                    task = plugin._dispatch(msg)
+                    if sid != "silent":
+                        async with asyncio.timeout(2):
+                            while not plugin._turns[sid, "new"].note:
+                                self.assertFalse(task.done())
+                                await asyncio.sleep(.01)
+                        items = [{"parts": [{"text": text}]}]
+                        plan = await plugin.on_planner_before_request(items=items, session_id=sid)
+                        self.assertIn("火星救援", str(plan))
+                        again = await plugin.on_planner_before_request(**plan["modified_kwargs"])
+                        self.assertEqual(str(again).count("mars:new"), 1)
+                        if sid == "wait":
+                            second = plugin._dispatch(dict(msg, message_id="next"))
+                            await asyncio.wait_for(second, 2)
+                        await plugin.on_plan(session_id=sid, output_items=[{"tool_call": {
+                            "func_name": "wait" if sid == "wait" else "reply", "args": {"msg_id": "new", "seconds": 8}}}])
+                        if sid == "no_id":
+                            reply = await plugin.on_reply(session_id=sid, match_text=text)
+                            self.assertIn("火星救援", reply["modified_kwargs"]["extra_prompt"])
+                            await plugin.on_segments(session_id=sid, segments=[{"text": "昨天发过了"}])
+                            await plugin.on_delivery(message={"session_id": sid, "processed_plain_text": "昨天发过了"}, sent=True)
+                        elif sid != "wait":
+                            self.assertEqual(await plugin.on_reply(session_id=sid, reply_message_id="other"), {})
+                            reply = await plugin.on_reply(session_id=sid, reply_message_id="new", extra_prompt="原要求")
+                            self.assertIn("原要求", reply["modified_kwargs"]["extra_prompt"])
+                            self.assertIn("火星救援", reply["modified_kwargs"]["extra_prompt"])
+                            await plugin.on_delivery(message=msg, reply_message_id="new", sent=sid == "normal")
+                    await asyncio.wait_for(task, 2)
+                    self.assertEqual(len(ctx.sent_hybrids)-before, int(sid not in {"normal", "no_id"}))
+            finally:
+                await plugin.on_unload()
+        asyncio.run(run())
+
     def test_whitelist_url_and_default_task_roast(self) -> None:
         async def _run() -> None:
             ctx = _FakeNativeCtx(self._tmp)
@@ -692,6 +1128,7 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 await plugin.process_group_message(
                     _make_group_msg(message_id="m_ban", sender_id="u2", timestamp=t0 + 7200, image_items=[{"hash": banned_hash}])
                 )
+                await asyncio.gather(*list(plugin._bg_tasks))
                 self.assertEqual(len(captured), 0)
 
                 # 3. 3 小时后纯文本复述同一情报 -> L1 召回原生图转文 -> L2 Decision 确认 -> L3 走指定轻量模型吐槽
@@ -1374,6 +1811,1039 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_cross_language_relaxed_threshold_and_same_lang_strict_gate(self) -> None:
+        async def _run() -> None:
+            t0 = 1_700_000_000.0
+            # cos([1, 0], [0.56, 0.8285]) ≈ 0.56 -> 低于普通门槛 0.66，但高于跨语种门槛 0.52
+            embeddings = {
+                "TVアニメ『葬送のフリーレン』第2期放送決定": [1.0, 0.0, 0.0, 0.0],
+                "听说芙莉莲第二季定档明年一月开播了": [0.56, 0.8284926, 0.0, 0.0],
+                "今天中午吃拉面还是盖浇饭比较好呢": [0.0, 0.0, 1.0, 0.0],
+                "晚上打算去吃顿好吃的烤肉庆祝一下": [0.0, 0.0, 0.56, 0.8284926],
+            }
+            ctx = _FakeNativeCtx(self._tmp, embeddings=embeddings)
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            captured: list[dict[str, Any]] = []
+            dc = _make_mock_decision_client(choice="same_news_or_meme", prob=0.91, captured=captured)
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc)
+            try:
+                # 1. 日文首发 + 3小时后中文搬运（sim=0.56）：跨语种门槛 0.52 放行 -> Decision 确认 -> 触发火星
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_jp",
+                        sender_id="u1",
+                        sender_name="日文速报",
+                        timestamp=t0,
+                        text="TVアニメ『葬送のフリーレン』第2期放送決定！",
+                    )
+                )
+                r_zh = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_zh",
+                        sender_id="u2",
+                        sender_name="中文搬运",
+                        timestamp=t0 + 10800.0,
+                        text="听说芙莉莲第二季定档明年一月开播了",
+                    )
+                )
+                assert r_zh is not None
+                self.assertTrue(r_zh["triggered"])
+                self.assertEqual(len(captured), 1)
+                self.assertIn("跨语种语义向量相似度", captured[0]["body"]["input"])
+
+                # 2. 同语种普通闲聊同样 sim=0.56：严守 0.66，绝不触发 Decision
+                plugin._group_last_roast.clear()
+                captured.clear()
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_chat1",
+                        sender_id="u3",
+                        timestamp=t0,
+                        text="今天中午吃拉面还是盖浇饭比较好呢",
+                    )
+                )
+                r_chat2 = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_chat2",
+                        sender_id="u4",
+                        timestamp=t0 + 10800.0,
+                        text="晚上打算去吃顿好吃的烤肉庆祝一下",
+                    )
+                )
+                self.assertIsNone(r_chat2)
+                await asyncio.gather(*list(plugin._bg_tasks))
+                self.assertEqual(len(captured), 0)
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_redact_preserves_dates_sales_and_authors_while_hiding_privacy(self) -> None:
+        from _slowpoke_test_pkg.decision_client import redact
+
+        news = (
+            "发布者“名作之壁吧_壁姐姐”：《某科学的超电磁炮F》定档 2027-04-12 与 2027/05/01 开播，"
+            "累计10000册、系列累计4000万部，原作/作者：镰池和马"
+        )
+        out_news = redact(news)
+        for kept in ("2027-04-12", "2027/05/01", "10000册", "4000万部", "作者：镰池和马", "名作之壁吧_壁姐姐"):
+            self.assertIn(kept, out_news)
+
+        private = (
+            "联系我 test@example.com 或 https://example.com/a @alice "
+            "手机号：138-1234-5678 国际+86 13912345678 QQ：123456 群号：743390727 "
+            "token=sk-1234567890123456789012345678"
+        )
+        out_priv = redact(private)
+        for hidden in (
+            "test@example.com",
+            "https://example.com/a",
+            "@alice",
+            "138-1234-5678",
+            "13912345678",
+            "123456",
+            "743390727",
+            "sk-1234567890123456789012345678",
+        ):
+            self.assertNotIn(hidden, out_priv)
+
+    def test_24h_shared_news_survives_500_spam_and_repost_stays_independent(self) -> None:
+        """刷屏 50/200/500 条后，24 小时内常规已分享资讯仍可语义召回阻止跟问误出警；搬运撞车独立运行不受 24h 影响。"""
+        import json
+        from unittest.mock import AsyncMock
+
+        async def _run() -> None:
+            now = time.time()
+            embeddings = {
+                "超炮": [1.0, 0.0, 0.0, 0.0],
+                "炮姐": [0.92, 0.3919, 0.0, 0.0],
+                "某科学的超电磁炮": [0.95, 0.3122, 0.0, 0.0],
+            }
+            ctx = _FakeNativeCtx(self._tmp, embeddings=embeddings, frequency_adjust={"s_group_1": 0})
+            ctx.call_capability = AsyncMock(return_value={
+                "success": True,
+                "messages": [
+                    _make_group_msg(message_id=f"spam_{i}", timestamp=now - 100 + i, text=f"刷屏水群消息哈哈{i}")
+                    for i in range(20)
+                ],
+                "results": [],
+            })
+            captured: list[dict[str, Any]] = []
+
+            def router(payload: dict[str, Any]) -> tuple[str, float]:
+                evts = payload.get("recent_events_24h") or []
+                if any("四月" in e.get("summary", "") for e in evts):
+                    return "recent_followup", 0.94
+                return "verify", 0.91
+
+            dc = _make_mock_decision_client(captured=captured, intent_router=router)
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.scope.respect_zero_frequency = False
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc)
+            try:
+                # 1. 发一条常规正式官宣（10 小时前）入库
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="formal_news_1",
+                        sender_id="u1",
+                        timestamp=now - 10 * 3600,
+                        text="正式官宣：某科学的超电磁炮第四季定档今年四月开播！",
+                    )
+                )
+                self.assertEqual(len(captured), 0)
+
+                # 2. 普通追问与日常闲聊不产生额外 Embedding/LLM 调用
+                embeds_before_chat = len(ctx.llm_embed_calls)
+                for idx, txt in enumerate(("超炮新PV出了？", "晚饭吃啥呀？", "今天好累了呀", "哈哈确实笑死")):
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id=f"chat_idle_{idx}",
+                            sender_id="u9",
+                            timestamp=now - 5000 + idx,
+                            text=txt,
+                        )
+                    )
+                self.assertEqual(len(ctx.llm_embed_calls), embeds_before_chat)
+
+                # 3. 刷屏 50 / 200 / 500 条后，群友用角色名+固定句式提问仍能从 24h 向量库召回并拦截
+                from _slowpoke_test_pkg.features import pack_vector
+                store = plugin._ensure_store()
+                spam_blob = pack_vector([0.0, 0.0, 0.0, 1.0])
+                inserted = 0
+                for target_spam in (50, 200, 500):
+                    while inserted < target_spam:
+                        inserted += 1
+                        store.upsert_entry(
+                            session_id="s_group_1",
+                            message_id=f"spam_row_{inserted}",
+                            sender_id="u8",
+                            sender_name="水群人",
+                            timestamp=now - 3600 + inserted,
+                            summary_text=f"无关日常刷屏内容编号{inserted}今天天气真不错",
+                            embedding_blob=spam_blob,
+                            embedding_dim=4,
+                        )
+                    plugin._verdict_cache.clear()
+                    plugin._verification_times.clear()
+                    captured.clear()
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id=f"q_paodie_{target_spam}",
+                            sender_id="u2",
+                            timestamp=now,
+                            text="炮姐居然四月播？",
+                        )
+                    )
+                    self.assertEqual(len(captured), 1, f"spam={target_spam}")
+                    sent_payload = json.loads(captured[0]["body"]["input"])
+                    self.assertEqual(len(sent_payload["recent_events_24h"]), 1, f"spam={target_spam}")
+                    self.assertIn("某科学的超电磁炮第四季定档今年四月开播", sent_payload["recent_events_24h"][0]["summary"])
+                self.assertNotIn("web.search", str(ctx.call_capability.await_args_list))
+                self.assertFalse(ctx.sent_hybrids)
+
+                # 4. 搬运撞车不受 24h 跟问冷却影响：另一人重复搬运同一正式消息，照常走 L1+L2 火星吐槽！
+                res_repost = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="formal_news_2",
+                        sender_id="u4",
+                        timestamp=now + 60,
+                        text="刚刚看到某科学的超电磁炮第四季定档今年四月开播！",
+                    )
+                )
+                assert res_repost is not None
+                self.assertTrue(res_repost["triggered"])
+                self.assertEqual(res_repost["match_kind"], "vector_decision")
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_semantic_24h_protection_fullname_image_and_distinct_events(self) -> None:
+        """场景 1/3/4/5/8：全称→简称、图片资讯→文字感叹、同主体不同事件（辞职 vs 复职）、超 24h 旧闻允许核查。"""
+        import json
+        from unittest.mock import AsyncMock
+
+        async def _run() -> None:
+            now = time.time()
+            img_hash = "c" * 64
+            image_rows = {
+                img_hash: {
+                    "image_hash": img_hash,
+                    "vlm_processed": True,
+                    "is_banned": False,
+                    "description": "【截图】官宣《某科学的超电磁炮》第四季新PV正式公开，将于明年放送",
+                }
+            }
+            embeddings = {
+                "超电磁炮": [1.0, 0.0, 0.0, 0.0],
+                "超炮": [0.90, 0.4359, 0.0, 0.0],
+                "CEO": [0.0, 0.0, 1.0, 0.0],
+                "星海": [0.0, 1.0, 0.0, 0.0],
+            }
+            ctx = _FakeNativeCtx(self._tmp, image_rows=image_rows, embeddings=embeddings, frequency_adjust={"s_group_1": 0})
+            old_pub = time.strftime("%Y-%m-%d", time.localtime(now - 90 * 86400))
+            old_quote = "官方早在三个月前就已公开星海动画化企划"
+
+            async def fake_cap(method: str, **kwargs: Any) -> dict[str, Any]:
+                if method == "message.get_recent":
+                    return {"messages": []}
+                if method == "web.search":
+                    q = str(kwargs.get("query") or "")
+                    if "星海" in q:
+                        return {
+                            "success": True,
+                            "result": {
+                                "results": [
+                                    {"title": "旧闻报道", "snippet": old_quote, "url": "https://example.org/star", "published_at": old_pub}
+                                ]
+                            },
+                        }
+                    return {"success": True, "result": {"results": []}}
+                return {"success": False}
+
+            ctx.call_capability = AsyncMock(side_effect=fake_cap)
+            ctx.llm.generate = AsyncMock(return_value={"response": json.dumps({"verified": True, "source": 1, "quote": old_quote})})
+            captured: list[dict[str, Any]] = []
+
+            def router(payload: dict[str, Any]) -> tuple[str, float]:
+                cur = payload["current"]
+                evts = payload.get("recent_events_24h") or []
+                if "超炮" in cur and any("超电磁炮" in e["summary"] and "PV" in e["summary"] for e in evts):
+                    return "recent_followup", 0.95
+                if "辞职" in cur and any("辞职" in e["summary"] for e in evts):
+                    return "recent_followup", 0.93
+                if "复职" in cur:
+                    # 同一人物但不同事件（辞职 != 复职），不判近期跟问
+                    return "verify", 0.90
+                return "verify", 0.92
+
+            dc = _make_mock_decision_client(captured=captured, intent_router=router)
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.scope.respect_zero_frequency = False
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc)
+            try:
+                # 1. 图片资讯入库（3 小时前，全称《某科学的超电磁炮》）
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="img_pv",
+                        sender_id="u1",
+                        timestamp=now - 3 * 3600,
+                        image_items=[{"hash": img_hash}],
+                    )
+                )
+                # 群友用简称文字感叹“超炮新PV居然出了？” -> 24h 向量召回图转文送 Decision -> 拦截，0 搜索 0 提醒
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="q_short_pv", sender_id="u2", timestamp=now, text="超炮新PV居然出了？")
+                )
+                self.assertEqual(len(captured), 1)
+                self.assertIn("超电磁炮", json.dumps(captured[-1]["body"]["input"], ensure_ascii=False))
+                self.assertFalse(ctx.sent_hybrids)
+
+                # 2. 跨领域新闻：A媒体报道“某公司CEO今日宣布辞职” -> B问“某公司CEO居然辞职了？”被拦截（进缓存）；
+                #    随后 C 问同人物不同事件“某公司CEO居然又复职了？” -> 事件词冲突（辞职 vs 复职）绝不被旧缓存误拦，照常进 Decision！
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="ceo_resign",
+                        sender_id="u1",
+                        timestamp=now - 2 * 3600,
+                        text="A媒体报道某科技公司CEO今日正式宣布辞职离任",
+                    )
+                )
+                plugin._verification_times.clear()
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="q_ceo_resign", sender_id="u2", timestamp=now + 10, text="听说那位CEO居然辞职了？")
+                )
+                self.assertEqual(plugin._stats["intent_checks"], 2)
+
+                # 问同一人物的不同事件“复职”：不得命中“辞职”的缓存
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="q_ceo_return", sender_id="u3", timestamp=now + 20, text="那位CEO居然又复职了？")
+                )
+                self.assertEqual(plugin._stats["intent_checks"], 3)
+                self.assertEqual(plugin._stats["verdict_cache_hits"], 0)
+
+                # 3. 超过 24 小时（30 小时前发过）且存在 90 天前可靠公开证据 -> 不受 24h 保护拦截，正常核查提醒
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="old_star",
+                        sender_id="u1",
+                        timestamp=now - 30 * 3600,
+                        text="星海动画化企划公开的消息大家看了吗",
+                    ),
+                    index_only=True,
+                )
+                plugin._verification_times.clear()
+                plugin._group_last_roast.clear()
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="q_star_old", sender_id="u4", timestamp=now + 30, text="星海居然动画化了？")
+                )
+                self.assertEqual(len(ctx.sent_hybrids), 1)
+                self.assertIn("大概 3 个月前就有消息啦", str(ctx.sent_hybrids[0]))
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_multi_user_verdict_cache_isolation_and_error_not_cached(self) -> None:
+        """场景 6/9：多人连续问同一事件命中缓存减少 Decision/搜索调用；跨群完全隔离；搜索异常绝不写入缓存。"""
+        from unittest.mock import AsyncMock
+
+        async def _run() -> None:
+            now = time.time()
+            embeddings = {
+                "芯片": [1.0, 0.0, 0.0, 0.0],
+                "出口禁令": [0.97, 0.2431, 0.0, 0.0],
+                "火星探索": [0.0, 1.0, 0.0, 0.0],
+            }
+            ctx = _FakeNativeCtx(
+                self._tmp,
+                embeddings=embeddings,
+                frequency_adjust={"s_group_1": 0, "s_group_2": 0},
+            )
+            search_calls: list[str] = []
+            fail_search = False
+
+            async def fake_cap(method: str, **kwargs: Any) -> dict[str, Any]:
+                if method == "message.get_recent":
+                    return {"messages": []}
+                if method == "web.search":
+                    search_calls.append(str(kwargs.get("query") or ""))
+                    if fail_search:
+                        raise RuntimeError("search backend timeout")
+                    return {"success": True, "result": {"results": []}}
+                return {"success": False}
+
+            ctx.call_capability = AsyncMock(side_effect=fake_cap)
+            captured: list[dict[str, Any]] = []
+            dc = _make_mock_decision_client(captured=captured, intent_choice="verify", prob=0.92)
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.scope.respect_zero_frequency = False
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc)
+            try:
+                # 1. 群 A：第 1 人询问芯片出口禁令 -> 1 次 Decision + 1 次搜索（无结果 -> 缓存 no_public_evidence）
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        session_id="s_group_1",
+                        group_id="10001",
+                        message_id="g1_q1",
+                        sender_id="u1",
+                        timestamp=now,
+                        text="芯片出口禁令居然已经取消了？",
+                    )
+                )
+                self.assertEqual(plugin._stats["intent_checks"], 1)
+                self.assertEqual(len(search_calls), 1)
+
+                # 2. 群 A：第 2 人同义换说法再问（sim=0.97 >= 0.86，事件词兼容）-> 命中语义缓存，0 Decision、0 搜索！
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        session_id="s_group_1",
+                        group_id="10001",
+                        message_id="g1_q2",
+                        sender_id="u2",
+                        timestamp=now + 10,
+                        text="出口禁令竟然真的取消了？",
+                    )
+                )
+                # 3. 群 A：第 3 人原话复读 -> 命中精确指纹缓存，0 Embedding、0 Decision、0 搜索！
+                embeds_before_exact = len(ctx.llm_embed_calls)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        session_id="s_group_1",
+                        group_id="10001",
+                        message_id="g1_q3",
+                        sender_id="u3",
+                        timestamp=now + 20,
+                        text="芯片出口禁令居然已经取消了？",
+                    )
+                )
+                self.assertEqual(len(ctx.llm_embed_calls), embeds_before_exact)
+                self.assertEqual(plugin._stats["intent_checks"], 1)
+                self.assertEqual(len(search_calls), 1)
+                self.assertEqual(plugin._stats["verdict_cache_hits"], 2)
+
+                # 4. 群 B（不同群聊）：问完全一样的问题绝不受群 A 缓存影响，独立触发 Decision 与搜索！
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        session_id="s_group_2",
+                        group_id="10002",
+                        message_id="g2_q1",
+                        sender_id="u9",
+                        timestamp=now + 30,
+                        text="芯片出口禁令居然已经取消了？",
+                    )
+                )
+                self.assertEqual(plugin._stats["intent_checks"], 2)
+                self.assertEqual(len(search_calls), 2)
+
+                # 5. 搜索服务异常时绝不写入否定缓存：恢复后同群再次询问仍能正常核查
+                fail_search = True
+                plugin._verification_times.clear()
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        session_id="s_group_1",
+                        group_id="10001",
+                        message_id="g1_err1",
+                        sender_id="u5",
+                        timestamp=now + 40,
+                        text="火星探索计划居然取消了？",
+                    )
+                )
+                self.assertEqual(plugin._stats["intent_checks"], 3)
+                fail_search = False
+                plugin._web_pause_until = 0.0
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        session_id="s_group_1",
+                        group_id="10001",
+                        message_id="g1_err2",
+                        sender_id="u6",
+                        timestamp=now + 50,
+                        text="火星探索计划居然取消了？",
+                    )
+                )
+                self.assertEqual(plugin._stats["intent_checks"], 4)
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_five_review_regressions_repost_bypass_submitted_cache_cooldown_pv_and_24h_ttl(self) -> None:
+        """回归验证 5 项深度审查问题：含“已经/居然是真的”纯文字搬运撞车、submitted 缓存区分、核查不抢搬运冷却、中文连写 PV 边界与 24h TTL 上限。"""
+        from unittest.mock import AsyncMock
+        from _slowpoke_test_pkg import native_memory
+        from _slowpoke_test_pkg.features import pack_vector
+
+        async def _run() -> None:
+            now = time.time()
+            # 1. P0-1：含“已经”或“居然是真的！”的纯文字官宣搬运绝不被 possible_question 豁免，照常撞车！
+            embeddings = {
+                "某科学的超电磁炮": [1.0, 0.0, 0.0, 0.0],
+                "超炮": [0.95, 0.3122, 0.0, 0.0],
+            }
+            ctx = _FakeNativeCtx(self._tmp, embeddings=embeddings)
+            ctx.call_capability = AsyncMock(return_value={"success": True, "messages": []})
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.roast.planner_first = False
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=_make_mock_decision_client())
+            try:
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_news",
+                        sender_id="u1",
+                        timestamp=now - 7200,
+                        text="官方宣布《某科学的超电磁炮》第四季定档明年四月开播，并公开主视觉图",
+                    )
+                )
+                for idx, repost_text in enumerate(
+                    (
+                        "官方已经宣布《某科学的超电磁炮》第四季定档明年四月开播，并公开主视觉图",
+                        "居然是真的！官方宣布《某科学的超电磁炮》第四季定档明年四月开播，并公开主视觉图",
+                    ),
+                    start=1,
+                ):
+                    plugin._group_last_roast.clear()
+                    plugin._event_last_roast.clear()
+                    hit = await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id=f"repost_{idx}",
+                            sender_id=f"u{idx + 1}",
+                            timestamp=now + idx * 10,
+                            text=repost_text,
+                        )
+                    )
+                    assert hit is not None, repost_text
+                    self.assertTrue(hit["triggered"], repost_text)
+                    self.assertEqual(hit["match_kind"], "vector_decision")
+
+                # 2. P0-2 & P1-3：主动核查任务入队只写短时 verification_submitted 且只更新 _group_last_verification，
+                #    绝不占用 _group_last_roast，1 秒后的 B 站视频精准撞车照常触发！
+                plugin._group_last_roast.clear()
+                plugin._group_last_verification.clear()
+                plugin._event_last_roast.clear()
+                plugin._verdict_cache.clear()
+                plugin._verification_times.clear()
+
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="bili_orig",
+                        sender_id="u1",
+                        timestamp=now - 7200,
+                        text="https://www.bilibili.com/video/BV1ab411c7mD",
+                    )
+                )
+                # B 提问触发 proactive 入队（模拟 Planner 未接手、主动任务入队成功但尚未回复）
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="q_proactive",
+                        sender_id="u2",
+                        timestamp=now,
+                        text="超炮第四季居然定档了？",
+                    )
+                )
+                self.assertEqual(plugin._stats["proactive_checks"], 1)
+                self.assertEqual(
+                    plugin._verdict_cache.lookup_exact("s_group_1", "超炮第四季居然定档了？"),
+                    "verification_submitted",
+                )
+                # 确认缓存 TTL 为短时 180s（而非 2 小时）
+                bucket = plugin._verdict_cache._sessions["s_group_1"]
+                entry = next(iter(bucket.values()))
+                self.assertLessEqual(entry.expires_at - time.monotonic(), 185.0)
+                self.assertNotIn("s_group_1", plugin._group_last_roast)
+
+                # 1 秒后 C 重发 B 站视频：绝不被核查冷却误杀！
+                url_hit = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="bili_repost",
+                        sender_id="u3",
+                        timestamp=now + 1,
+                        text="大伙快看 https://www.bilibili.com/video/BV1ab411c7mD",
+                    )
+                )
+                assert url_hit is not None
+                self.assertTrue(url_hit["triggered"])
+                self.assertEqual(url_hit["match_kind"], "url")
+
+                # 3. P1-4：中文与英文连写“出新PV了”正确提取 pv 事件词，不误命中“制作决定”的无证据缓存
+                self.assertEqual(
+                    native_memory.event_conflict_tokens("超炮第四季居然制作决定了？"),
+                    frozenset({"第四季", "制作决定"}),
+                )
+                self.assertEqual(
+                    native_memory.event_conflict_tokens("超炮第四季居然出新PV了？"),
+                    frozenset({"第四季", "pv"}),
+                )
+                cache = native_memory.EventVerdictCache(vector_threshold=0.86)
+                v1 = pack_vector([1.0, 0.0, 0.0, 0.0])
+                v2 = pack_vector([0.90, 0.4359, 0.0, 0.0])  # cos = 0.90 >= 0.86
+                cache.put("s1", "no_public_evidence", "超炮第四季居然制作决定了？", v1, 4)
+                self.assertIsNone(cache.lookup_semantic("s1", "超炮第四季居然出新PV了？", v2, 4))
+
+                # 4. P2-5：23 小时前的原始资讯触发保护缓存时，TTL 被封顶为剩余 1 小时（绝不延长至 29 小时）
+                plugin._verdict_cache.clear()
+                plugin._verification_times.clear()
+                plugin._group_last_roast.clear()
+                plugin._group_last_verification.clear()
+                ctx.call_capability = AsyncMock(
+                    return_value={
+                        "messages": [
+                            _make_group_msg(
+                                message_id="old_23h",
+                                sender_id="u1",
+                                timestamp=now - 23 * 3600,
+                                text="超炮第四季新 PV 公开！",
+                            )
+                        ]
+                    }
+                )
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="q_at_23h",
+                        sender_id="u2",
+                        timestamp=now,
+                        text="超炮居然出新PV了？",
+                    )
+                )
+                # 当前时刻缓存命中，但推进 2 小时（原始资讯已过 25 小时）后必须已过期！
+                mono_now = time.monotonic()
+                self.assertEqual(
+                    plugin._verdict_cache.lookup_exact("s_group_1", "超炮居然出新PV了？", now=mono_now),
+                    "recent_followup",
+                )
+                self.assertIsNone(
+                    plugin._verdict_cache.lookup_exact("s_group_1", "超炮居然出新PV了？", now=mono_now + 2 * 3600),
+                )
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_fixed_three_pattern_triggers_and_strict_non_triggers(self) -> None:
+        """只保留明确迟知 / 后知后觉 / 惊讶确认三类固定触发句式，严格放过普通追问、感叹、陈述与“的吗”问句。"""
+        import json
+        from unittest.mock import AsyncMock
+        from _slowpoke_test_pkg import native_memory
+
+        # 1. 三类正例必须命中
+        for pos in (
+            "我才知道超炮出第四季了",
+            "刚发现这部动画化了",
+            "原来这个已经动画化了",
+            "我是不是火星了",
+            "原来2.5已经完结了",
+            "超炮居然都出第四季了？",
+            "这个竟然已经完结了？",
+            "我才发现bgm r18的内容全被ban了",
+        ):
+            self.assertTrue(native_memory.possible_question(pos), f"expected trigger: {pos}")
+
+        # 2. 必须放过的反例（绝不因“已经/出了/官宣了”或普通感叹/追问频繁触发）
+        for neg in (
+            "超炮新PV出了？",
+            "卧槽，超炮第四季！",
+            "这个什么时候动画化的？",
+            "听说四月播，真的假的？",
+            "已经官宣了。",
+            "已经动画化了？",
+            "这个是公开的吗",
+            "原作结局居然写的这么好",
+            "GTQ今天就配信了啊",
+            "o÷又砍额度了？",
+            "街角还有档期问题吗",
+            "官方已经宣布《某科学的超电磁炮》第四季定档明年四月开播，并公开主视觉图",
+        ):
+            self.assertFalse(native_memory.possible_question(neg), f"expected skip: {neg}")
+
+        # 3. “这个是公开的吗”归入 discussion_only，绝不误入搬运库
+        self.assertTrue(native_memory.discussion_only("这个是公开的吗"))
+
+        async def _run() -> None:
+            now = time.time()
+            old_quote = "官方早在去年一月就宣布魔法少女新作动画化"
+            ctx = _FakeNativeCtx(
+                self._tmp,
+                embeddings={"魔法少女": [1.0, 0.0, 0.0, 0.0]},
+                frequency_adjust={"s_group_1": 0},
+            )
+
+            async def fake_cap(method: str, **kwargs: Any) -> dict[str, Any]:
+                if method == "message.get_recent":
+                    return {"messages": []}
+                if method == "web.search":
+                    q = str(kwargs.get("query") or "")
+                    if "魔法少女" in q:
+                        return {
+                            "success": True,
+                            "result": {
+                                "results": [
+                                    {
+                                        "title": "魔法少女新作动画化公告",
+                                        "url": "https://example.com/news/mg-2025",
+                                        "published_at": "2025-01-10",
+                                        "snippet": old_quote,
+                                    }
+                                ]
+                            },
+                        }
+                    return {"success": True, "result": {"results": []}}
+                return {"success": False}
+
+            ctx.call_capability = AsyncMock(side_effect=fake_cap)
+            ctx.llm.generate = AsyncMock(
+                return_value={"response": json.dumps({"verified": True, "source": 1, "quote": old_quote})}
+            )
+            dc = _make_mock_decision_client(intent_choice="verify", prob=0.92)
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.scope.respect_zero_frequency = False
+            cfg.roast.planner_first = False
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc)
+            try:
+                # 放过的普通追问、感叹与“这个是公开的吗”：0 Decision、0 搜索、且“这个是公开的吗”不入库
+                for idx, skipped_text in enumerate(
+                    ("超炮新PV出了？", "卧槽，超炮第四季！", "已经官宣了。", "这个是公开的吗", "听说四月播，真的假的？")
+                ):
+                    await plugin.process_group_message(
+                        _make_group_msg(message_id=f"skip_{idx}", sender_id="u1", timestamp=now + idx, text=skipped_text)
+                    )
+                self.assertEqual(plugin._stats["intent_checks"], 0)
+                summaries = [
+                    r[0]
+                    for r in plugin._ensure_store()
+                    ._ensure_conn()
+                    .execute("SELECT summary_text FROM mars_entries WHERE session_id = 's_group_1'")
+                    .fetchall()
+                ]
+                self.assertNotIn("这个是公开的吗", summaries)
+
+                # 命中固定迟知句式且有可靠公开证据 -> 正常公开核查并提醒
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="real_mars_1",
+                        sender_id="u5",
+                        timestamp=now + 30,
+                        text="刚发现魔法少女新作动画化了",
+                    )
+                )
+                self.assertEqual(plugin._stats["intent_checks"], 1)
+                self.assertEqual(len(ctx.sent_hybrids), 1)
+                self.assertIn("https://example.com/news/mg-2025", str(ctx.sent_hybrids[0]))
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_p1_fixes_news_share_routing_planner_timing_and_fast_followup(self) -> None:
+        """回归验证 4 项 P1 修复：去除 _RUMOR、纯文字官宣分流/迟知优先、Planner 两种回调时序一致性、快路径触发词。"""
+        from unittest.mock import AsyncMock
+        from _slowpoke_test_pkg import native_memory
+
+        # 1. 无 _RUMOR 专用正则，且官宣正文（含句尾感叹词/辟谣传闻）不误拦、迟知前缀不被官宣规则反抢
+        self.assertFalse(hasattr(native_memory, "_RUMOR"))
+        self.assertTrue(native_memory.looks_like_news_share("官方已经宣布《超炮》第四季定档明年四月了啊"))
+        self.assertTrue(native_memory.looks_like_news_share("官方已经宣布《超炮》第四季定档明年四月，并辟谣延期传闻"))
+        self.assertFalse(native_memory.looks_like_news_share("我才知道《超炮》官方已经宣布第四季定档明年四月了"))
+        self.assertTrue(native_memory.possible_question("我才知道《超炮》官方已经宣布第四季定档明年四月了"))
+
+        # 2. 零模型快路径覆盖才听说/才看到/刚发现/才得知，且忽略带尾随空格的问句
+        self.assertEqual(native_memory.find_followed_announcement_index("我才听说某番定档了", ["某番定档"]), 0)
+        self.assertEqual(native_memory.find_followed_announcement_index("我才看到三体动画化了", ["三体动画化了"]), 0)
+        self.assertEqual(native_memory.find_followed_announcement_index("我刚发现超炮出第三季了", ["超炮出第三季"]), 0)
+        self.assertEqual(native_memory.find_followed_announcement_index("我才得知某作完结了", ["某作完结了"]), 0)
+        self.assertIsNone(native_memory.find_followed_announcement_index("我才知道某番定档了", ["某番定档了吗? "]))
+
+        async def _run() -> None:
+            now = time.time()
+            embeddings = {
+                "超炮": [1.0, 0.0, 0.0, 0.0],
+                "某科学的超电磁炮": [1.0, 0.0, 0.0, 0.0],
+                "星际": [0.0, 1.0, 0.0, 0.0],
+                "科幻小说": [0.0, 0.0, 1.0, 0.0],
+            }
+            ctx = _FakeNativeCtx(self._tmp, embeddings=embeddings)
+            ctx.call_capability = AsyncMock(return_value={"success": True, "messages": []})
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.roast.planner_first = False
+            plugin = self._build_plugin(
+                ctx,
+                cfg=cfg,
+                decision_client=_make_mock_decision_client(
+                    intent_router=lambda data: (
+                        ("recent_followup", 0.93) if data.get("recent_events_24h") else ("verify", 0.92)
+                    )
+                ),
+            )
+            try:
+                # 3. 含句尾感叹词 / “辟谣延期传闻”的纯文字官宣搬运照常撞车，不被 discussion_only 或 _RUMOR 丢弃
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_ra",
+                        sender_id="u1",
+                        timestamp=now - 7200,
+                        text="官方已经宣布《超炮》第四季定档明年四月开播",
+                    )
+                )
+                for idx, repost_text in enumerate(
+                    (
+                        "官方已经宣布《超炮》第四季定档明年四月了啊",
+                        "官方已经宣布《超炮》第四季定档明年四月，并辟谣延期传闻",
+                    ),
+                    start=1,
+                ):
+                    plugin._group_last_roast.clear()
+                    plugin._event_last_roast.clear()
+                    hit = await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id=f"ra_repost_{idx}",
+                            sender_id=f"u{idx + 1}",
+                            timestamp=now + idx * 10,
+                            text=repost_text,
+                        )
+                    )
+                    assert hit is not None, repost_text
+                    self.assertTrue(hit["triggered"], repost_text)
+
+                # 4. 迟知前缀 + 官宣正文走公开核查路径，不走搬运撞车
+                plugin._group_last_roast.clear()
+                plugin._group_last_verification.clear()
+                plugin._verdict_cache.clear()
+                plugin._verification_times.clear()
+                ctx.sent_hybrids.clear()
+                # 4a. 本群 2 小时前发过的超炮：走迟知路径并命中 24h 跟问保护，不触发搬运吐槽
+                hit_late_recent = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="late_prefix_recent",
+                        sender_id="u9",
+                        timestamp=now + 50,
+                        text="我才知道《超炮》官方已经宣布第四季定档明年四月了",
+                    )
+                )
+                self.assertIsNone(hit_late_recent)
+                self.assertEqual(plugin._stats["skipped_cooldown"], 1)
+                self.assertFalse(ctx.sent_hybrids)
+
+                # 4b. 本群 24h 未发过的官宣内容：走迟知意图判定与核查入队，而非搬运入库
+                hit_late_old = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="late_prefix_old",
+                        sender_id="u9",
+                        timestamp=now + 60,
+                        text="我才知道《星际》官方已经宣布第二季定档明年秋季了",
+                    )
+                )
+                self.assertIsNone(hit_late_old)
+                self.assertEqual(plugin._stats["intent_checks"], 2)
+                self.assertEqual(plugin._stats["proactive_checks"], 1)
+
+                # 5. Planner 两种回调时序（先发“不知道呢”再恢复核查 vs 先完成提交再收回调）行为一致：
+                #    均只写 180s verification_submitted，且绝不占用 _group_last_roast 搬运冷却
+                for order_name, deliver_first in (("submit_then_deliver", False), ("deliver_then_submit", True)):
+                    plugin._group_last_roast.clear()
+                    plugin._group_last_verification.clear()
+                    plugin._verdict_cache.clear()
+                    plugin._verification_times.clear()
+                    mid = f"q_{order_name}"
+                    q_text = "我才知道某科幻小说要动画化了"
+                    msg = _make_group_msg(message_id=mid, sender_id="u5", timestamp=now + 100, text=q_text)
+
+                    task = plugin._dispatch(msg)
+                    # 等 _verify_public 设置好 turn.note 并进入等待
+                    for _ in range(50):
+                        turn = plugin._turns.get(("s_group_1", mid))
+                        if turn is not None and turn.note:
+                            break
+                        await asyncio.sleep(0.01)
+
+                    await plugin.on_planner_before_request(
+                        items=[{"item_type": "UserMessageItem", "parts": [{"type": "text", "text": f"[{mid}] {q_text}"}]}],
+                        session_id="s_group_1",
+                        tool_definitions=[{"function": {"name": "reply"}}],
+                    )
+                    if deliver_first:
+                        await plugin.on_delivery(
+                            message={"session_id": "s_group_1", "reply_to": mid, "processed_plain_text": "不知道呢"},
+                            sent=True,
+                            reply_message_id=mid,
+                        )
+                        await asyncio.wait_for(task, 2)
+                    else:
+                        await asyncio.wait_for(task, 2)
+                        await plugin.on_delivery(
+                            message={"session_id": "s_group_1", "reply_to": mid, "processed_plain_text": "不知道呢"},
+                            sent=True,
+                            reply_message_id=mid,
+                        )
+
+                    self.assertEqual(
+                        plugin._verdict_cache.lookup_exact("s_group_1", q_text),
+                        "verification_submitted",
+                        order_name,
+                    )
+                    bucket = plugin._verdict_cache._sessions["s_group_1"]
+                    entry = next(iter(bucket.values()))
+                    self.assertLessEqual(entry.expires_at - time.monotonic(), 185.0, order_name)
+                    self.assertNotIn("s_group_1", plugin._group_last_roast, order_name)
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_24h_semantic_ttl_bound_by_matched_event_and_tightened_patterns(self) -> None:
+        """回归验证：24h 双候选语义保护永不越界（matched_event 精准绑定 + 无该字段时最早时间兜底 + context 封顶）及迟知正则防误触。"""
+        from unittest.mock import AsyncMock
+        import json
+        from _slowpoke_test_pkg import native_memory
+
+        # 1. P2 误触发拦截 + 正例保持
+        for neg in (
+            "原来的版本还能用吗？",
+            "原来如此！",
+            "原来是这样！",
+            "我原来以为明天才出",
+            "居然这么好吃！",
+            "居然这么贵！",
+        ):
+            self.assertFalse(native_memory.possible_question(neg), f"expected skip: {neg}")
+        for pos in (
+            "我才知道某某动画化了",
+            "原来这个已经动画化了",
+            "原来2.5已经完结了",
+            "超炮居然出新PV了！",
+            "炮姐居然四月播？",
+        ):
+            self.assertTrue(native_memory.possible_question(pos), f"expected trigger: {pos}")
+
+        async def _run() -> None:
+            now = time.time()
+            # 构造双候选：e1 为 23h50m 前的第四季定档，e2 为 1h 前的剧场版新 PV，向量均高相似
+            embeddings = {
+                "第四季定档": [1.0, 0.0, 0.0, 0.0],
+                "剧场版": [0.95, 0.3122, 0.0, 0.0],
+            }
+            question = "我才知道超炮第四季定档了"
+
+            async def run_case(
+                case_name: str,
+                *,
+                matched_event_router: Any = None,
+                with_events: bool = True,
+                context_msgs: list[dict[str, Any]] | None = None,
+            ) -> float:
+                case_dir = self._tmp / case_name
+                case_dir.mkdir(parents=True, exist_ok=True)
+                ctx = _FakeNativeCtx(case_dir, embeddings=embeddings)
+                ctx.call_capability = AsyncMock(return_value={"success": True, "messages": context_msgs or [
+                    _make_group_msg(message_id="chat", timestamp=now-5, text="其他作品的新预告公开")
+                ]})
+                cfg = MarsDetectorConfig()
+                cfg.scope.mode = "all"
+                cfg.roast.planner_first = False
+                captured: list[dict[str, Any]] = []
+                plugin = self._build_plugin(
+                    ctx,
+                    cfg=cfg,
+                    decision_client=_make_mock_decision_client(
+                        captured=captured,
+                        intent_choice="recent_followup",
+                        prob=0.93,
+                        matched_event_router=matched_event_router,
+                    ),
+                )
+                try:
+                    if with_events:
+                        await plugin.process_group_message(
+                            _make_group_msg(
+                                message_id="ev_old_23h50m",
+                                sender_id="u1",
+                                timestamp=now - (23 * 3600 + 50 * 60),
+                                text="官方宣布某科学的超电磁炮第四季定档明年四月开播",
+                            ),
+                            index_only=True,
+                        )
+                        await plugin.process_group_message(
+                            _make_group_msg(
+                                message_id="ev_new_1h",
+                                sender_id="u2",
+                                timestamp=now - 3600,
+                                text="官方宣布某科学的超电磁炮剧场版最新宣传片公布" + "宣传片画面描述。" * 16 + "明年上映",
+                            ),
+                            index_only=True,
+                        )
+                    mono_before = time.monotonic()
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="q_dual",
+                            sender_id="u3",
+                            timestamp=now,
+                                text=question,
+                        )
+                    )
+                    self.assertEqual(plugin._stats["skipped_cooldown"], 1)
+                    if with_events:
+                        self.assertIn("matched_event", captured[0]["body"]["questions"])
+                    else:
+                        self.assertNotIn("recent_events_24h", captured[0]["body"]["input"])
+                    payload = json.loads(captured[0]["body"]["input"])
+                    self.assertEqual(len(payload["context"]), 0 if with_events else 1)
+                    if with_events:
+                        promo = next(e["summary"] for e in payload["recent_events_24h"] if "剧场版" in e["summary"])
+                        self.assertEqual(len(promo), 120)
+                        self.assertTrue(promo.endswith("明年上映"))
+                        rows = plugin._ensure_store().recent_dated_summaries("s_group_1", now-86400, now, "q_dual")
+                        self.assertIn("宣传片画面描述。" * 16, rows[-1][1])
+                    bucket = plugin._verdict_cache._sessions["s_group_1"]
+                    entry = next(iter(bucket.values()))
+                    return entry.expires_at - mono_before
+                finally:
+                    await plugin.on_unload()
+
+            # Case A：Decision 未返回 matched_event（兼容旧 mock / 缺省响应）-> 保守取最早时间戳，严格 <= 10 分钟
+            ttl_fallback = await run_case("fallback", matched_event_router=None)
+            self.assertLessEqual(ttl_fallback, 605.0)
+            self.assertGreaterEqual(ttl_fallback, 540.0)
+
+            # Case B：Decision 精准选中 23h50m 前那条（第四季定档）-> 剩余 10 分钟
+            def pick_by_keyword(keyword: str):
+                def _pick(payload: dict[str, Any]) -> str:
+                    for ev in payload.get("recent_events_24h") or []:
+                        if keyword in ev.get("summary", ""):
+                            return str(ev.get("event_id") or "")
+                    return ""
+                return _pick
+
+            ttl_exact_old = await run_case("exact_old", matched_event_router=pick_by_keyword("第四季定档"))
+            self.assertLessEqual(ttl_exact_old, 605.0)
+            self.assertGreaterEqual(ttl_exact_old, 540.0)
+
+            # Case C：Decision 精准选中 1h 前那条（剧场版）-> 保留完整 6 小时保护，不无谓缩短
+            ttl_exact_new = await run_case("exact_new", matched_event_router=pick_by_keyword("剧场版"))
+            self.assertGreater(ttl_exact_new, 5 * 3600)
+            self.assertLessEqual(ttl_exact_new, 6 * 3600 + 5.0)
+
+            # Case D：无向量事件、仅靠 23h50m 前的 context 命中 recent_followup -> 同样封顶为剩余 10 分钟
+            ttl_context_only = await run_case(
+                "context_only",
+                with_events=False,
+                context_msgs=[
+                    _make_group_msg(
+                        message_id="ctx_23h50m",
+                        sender_id="u1",
+                        timestamp=now - (23 * 3600 + 50 * 60),
+                        text="某科学的超电磁炮新一季官宣明年四月开播",
+                    )
+                ],
+            )
+            self.assertLessEqual(ttl_context_only, 605.0)
+            self.assertGreaterEqual(ttl_context_only, 540.0)
+
+        asyncio.run(_run())
 
 if __name__ == "__main__":
     unittest.main()
