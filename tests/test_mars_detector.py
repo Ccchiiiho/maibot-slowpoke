@@ -252,15 +252,17 @@ def _make_mock_decision_client(
     intent_choice: str | None = None,
     intent_router: Any = None,
     matched_event_router: Any = None,
+    mars_router: Any = None,
 ) -> MarsDecisionClient:
+    mars_opts = (
+        "same_news_or_meme",
+        "same_event_new_update",
+        "same_topic_discussion",
+        "callback_or_quote",
+        "unrelated",
+    )
     rest = (1.0 - prob) / 4.0
-    probs = {
-        "same_news_or_meme": rest,
-        "same_event_new_update": rest,
-        "same_topic_discussion": rest,
-        "callback_or_quote": rest,
-        "unrelated": rest,
-    }
+    probs = {k: rest for k in mars_opts}
     probs[choice] = prob
     intent_opts = ("verify", "recent_followup", "new_update", "other_skip")
 
@@ -296,8 +298,14 @@ def _make_mock_decision_client(
                         "probabilities": {me_choice: 0.9},
                     }
             return httpx.Response(200, json={"answers": intent_answers})
+        m_choice, m_probs = choice, probs
+        if callable(mars_router):
+            m_choice, m_prob = mars_router(json.loads(parsed_body["input"]))
+            m_rest = (1.0 - m_prob) / 4.0
+            m_probs = {k: m_rest for k in mars_opts}
+            m_probs[m_choice] = m_prob
         answers: dict[str, Any] = {
-            "mars": {"type": "choice", "choice": choice, "probabilities": probs}
+            "mars": {"type": "choice", "choice": m_choice, "probabilities": m_probs}
         }
         if '"best_candidate"' in body:
             answers["best_candidate"] = {
@@ -578,9 +586,14 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
         ctx: _FakeNativeCtx,
         cfg: MarsDetectorConfig | None = None,
         decision_client: MarsDecisionClient | None = None,
+        *,
+        disable_hold: bool = True,
     ) -> MarsDetectorPlugin:
         plugin = MarsDetectorPlugin()
-        plugin._fallback_cfg = cfg or MarsDetectorConfig()
+        target_cfg = cfg or MarsDetectorConfig()
+        if disable_hold:
+            target_cfg.roast.followup_hold_seconds = 0.0
+        plugin._fallback_cfg = target_cfg
         plugin._set_context(ctx)  # type: ignore[arg-type]
         plugin._decision_client = decision_client
         return plugin
@@ -2932,6 +2945,333 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
             )
             self.assertLessEqual(ttl_context_only, 605.0)
             self.assertGreaterEqual(ttl_context_only, 540.0)
+
+        asyncio.run(_run())
+
+    def test_followup_hold_cancels_question_and_commentary_but_roasts_silent_repost(self) -> None:
+        """回归验证：纯图/带图/链接命中先挂起，同发送者追问或感慨撤警、图文混发走意图判断、无追话到期照常出警。"""
+        import json
+
+        async def _run() -> None:
+            t0 = 1_700_000_000.0
+            h_grid = "a1" * 32
+            h_grid_vlm = "b2" * 32
+            h_same = "c3" * 32
+            image_rows = {
+                h_grid: {
+                    "image_hash": h_grid,
+                    "vlm_processed": True,
+                    "is_banned": False,
+                    "description": "【截图】@SSSS_PROJECT NEXT GRIDMAN PROJECT 制作决定PV公开，监督冈本，动画制作TriF工作室",
+                },
+                h_grid_vlm: {
+                    "image_hash": h_grid_vlm,
+                    "vlm_processed": False,
+                    "is_banned": False,
+                    "description": "",
+                },
+                h_same: {
+                    "image_hash": h_same,
+                    "vlm_processed": True,
+                    "is_banned": False,
+                    "description": "【截图】《电光超人古立特》新作制作阵容公开",
+                },
+            }
+            embeddings = {
+                "NEXT GRIDMAN PROJECT": [1.0, 0.0, 0.0, 0.0],
+                "TriF工作室": [0.96, 0.28, 0.0, 0.0],
+            }
+            ctx = _FakeNativeCtx(self._tmp, image_rows=image_rows, embeddings=embeddings)
+            captured: list[dict[str, Any]] = []
+
+            def mars_router(payload: dict[str, Any]) -> tuple[str, float]:
+                cur = payload.get("current") or {}
+                followups = cur.get("followup_texts") or []
+                sender_txt = str(cur.get("sender_text") or "")
+                joined = sender_txt + " " + " ".join(followups)
+                if "扳机社" in joined or "悬" in joined:
+                    return ("same_topic_discussion", 0.94)
+                return ("same_news_or_meme", 0.92)
+
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.roast.planner_first = False
+            cfg.roast.followup_hold_seconds = 0.28
+            cfg.roast.group_cooldown_seconds = 10
+            cfg.detection.image_wait_seconds = 0.35
+            cfg.decision.verify_deterministic_hits = False
+            dc = _make_mock_decision_client(captured=captured, mars_router=mars_router)
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc, disable_hold=False)
+            try:
+                # 历史源消息 1：文字版 NEXT GRIDMAN PROJECT
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_grid_text",
+                        sender_id="u_origin",
+                        sender_name="andI",
+                        timestamp=t0,
+                        text="「NEXT GRIDMAN PROJECT」制作決定PV公開 STAFF 监督冈本 TriF工作室",
+                    ),
+                    index_only=True,
+                )
+                # 历史源消息 2：原图 h_same
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_same_img",
+                        sender_id="u_origin",
+                        sender_name="andI",
+                        timestamp=t0,
+                        image_items=[{"hash": h_same}],
+                    ),
+                    index_only=True,
+                )
+
+                # Case 1：裸图命中后挂起，同一发送者 0.04s 后追问“人设是谁” -> 立即撤警不出警，不追加 Decision 调用
+                captured.clear()
+                ctx.sent_hybrids.clear()
+                t_img1 = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="m_img_ask",
+                            sender_id="u_silver",
+                            sender_name="银梦杀手",
+                            timestamp=t0 + 7200,
+                            image_items=[{"hash": h_grid}],
+                        )
+                    )
+                )
+                await asyncio.sleep(0.04)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_ask_1",
+                        sender_id="u_silver",
+                        sender_name="银梦杀手",
+                        timestamp=t0 + 7211,
+                        text="人设是谁",
+                    )
+                )
+                res_ask = await asyncio.wait_for(t_img1, 1.0)
+                assert res_ask is not None
+                self.assertFalse(res_ask["triggered"])
+                self.assertEqual(res_ask["reason"], "non_share_intent")
+                self.assertEqual(len(ctx.sent_hybrids), 0)
+                # L2 初判调用了 1 次，追问命中高确定性细节提问快路径，未额外发第 2 次 Decision
+                self.assertEqual(len(captured), 1)
+
+                # Case 2：复现真实 22:59:01 / 22:59:12 竞态 —— 裸图尚在等待 VLM 识图时，追问“人设是谁”已先到达
+                captured.clear()
+                t_img2 = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="m_img_vlm_race",
+                            sender_id="u_silver",
+                            sender_name="银梦杀手",
+                            timestamp=t0 + 7300,
+                            image_items=[{"hash": h_grid_vlm}],
+                        )
+                    )
+                )
+                await asyncio.sleep(0.03)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_ask_race",
+                        sender_id="u_silver",
+                        sender_name="银梦杀手",
+                        timestamp=t0 + 7311,
+                        text="人设是谁",
+                    )
+                )
+                await asyncio.sleep(0.03)
+                ctx.image_rows[h_grid_vlm]["vlm_processed"] = True
+                ctx.image_rows[h_grid_vlm]["description"] = (
+                    "【截图】@SSSS_PROJECT NEXT GRIDMAN PROJECT 制作决定PV公开，监督冈本，动画制作TriF工作室"
+                )
+                res_race = await asyncio.wait_for(t_img2, 1.5)
+                assert res_race is not None
+                self.assertFalse(res_race["triggered"])
+                self.assertEqual(res_race["reason"], "non_share_intent")
+                self.assertEqual(len(captured), 0)
+                self.assertEqual(len(ctx.sent_hybrids), 0)
+
+                # Case 3：裸图命中后同一发送者连发两句感慨（“我丢” + “可惜不是扳机社了”）-> 合并送 Decision 复判后撤警
+                captured.clear()
+                t_img3 = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="m_img_comment",
+                            sender_id="u_comment",
+                            sender_name="路人甲",
+                            timestamp=t0 + 7400,
+                            image_items=[{"hash": h_grid}],
+                        )
+                    )
+                )
+                await asyncio.sleep(0.03)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_c1",
+                        sender_id="u_comment",
+                        sender_name="路人甲",
+                        timestamp=t0 + 7404,
+                        text="我丢",
+                    )
+                )
+                await asyncio.sleep(0.03)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_c2",
+                        sender_id="u_comment",
+                        sender_name="路人甲",
+                        timestamp=t0 + 7409,
+                        text="可惜不是扳机社了",
+                    )
+                )
+                res_comment = await asyncio.wait_for(t_img3, 1.5)
+                assert res_comment is not None
+                self.assertFalse(res_comment["triggered"])
+                self.assertEqual(res_comment["reason"], "non_share_intent")
+                self.assertEqual(res_comment["label"], "same_topic_discussion")
+                recheck_payload = json.loads(captured[-1]["body"]["input"])
+                self.assertEqual(recheck_payload["current"]["followup_texts"], ["我丢", "可惜不是扳机社了"])
+                self.assertEqual(len(ctx.sent_hybrids), 0)
+
+                # Case 4：同一条消息图文混发命中 L0 确定性 image_hash（即使 verify_deterministic_hits=False）
+                # 4a. 配文“人设是谁” -> 快路径直接撤警
+                captured.clear()
+                res_inline_q = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_inline_q",
+                        sender_id="u_inline",
+                        timestamp=t0 + 7500,
+                        text="人设是谁",
+                        image_items=[{"hash": h_same}],
+                    )
+                )
+                assert res_inline_q is not None
+                self.assertFalse(res_inline_q["triggered"])
+                self.assertEqual(res_inline_q["reason"], "non_share_intent")
+                self.assertEqual(len(captured), 0)
+
+                # 4b. 配文感慨“可惜不是扳机社了，感觉有点悬” -> 送 Decision 带 sender_text 复判后撤警
+                res_inline_c = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_inline_c",
+                        sender_id="u_inline",
+                        timestamp=t0 + 7510,
+                        text="可惜不是扳机社了，感觉有点悬",
+                        image_items=[{"hash": h_same}],
+                    )
+                )
+                assert res_inline_c is not None
+                self.assertFalse(res_inline_c["triggered"])
+                self.assertEqual(res_inline_c["reason"], "non_share_intent")
+                self.assertEqual(len(captured), 1)
+                self.assertIn("可惜不是扳机社了", json.loads(captured[0]["body"]["input"])["current"]["sender_text"])
+                self.assertEqual(len(ctx.sent_hybrids), 0)
+
+                # Case 5：裸图命中后挂起，期间只有【其他群友】发言“人设是谁”，发送者本人始终沉默 -> 到期照常出警！
+                t_img5 = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="m_img_silent",
+                            sender_id="u_silent",
+                            sender_name="纯搬运工",
+                            timestamp=t0 + 7600,
+                            image_items=[{"hash": h_same}],
+                        )
+                    )
+                )
+                await asyncio.sleep(0.04)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_other_user_q",
+                        sender_id="u_bystander",
+                        sender_name="旁观者",
+                        timestamp=t0 + 7605,
+                        text="人设是谁",
+                    )
+                )
+                res_silent = await asyncio.wait_for(t_img5, 1.5)
+                assert res_silent is not None
+                self.assertTrue(res_silent["triggered"])
+                self.assertEqual(res_silent["match_kind"], "image_hash")
+                self.assertEqual(len(ctx.sent_hybrids), 1)
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
+    def test_persistent_event_dedup_survives_restart_and_supports_timed_expiry(self) -> None:
+        """回归验证：同事件去重持久化落库（重启不丢、event_dedup_seconds=0 只出一次警、正数按时过期、prune 同步清理）。"""
+
+        async def _run() -> None:
+            t0 = 1_700_000_000.0
+            url = "https://www.bilibili.com/video/BV1ab411c7mD"
+            ctx1 = _FakeNativeCtx(self._tmp)
+            cfg1 = MarsDetectorConfig()
+            cfg1.scope.mode = "all"
+            cfg1.roast.planner_first = False
+            cfg1.roast.group_cooldown_seconds = 10
+            cfg1.roast.event_dedup_seconds = 0  # 同事件永久只出警一次
+            plugin1 = self._build_plugin(ctx1, cfg=cfg1)
+            try:
+                await plugin1.on_load()
+                await plugin1.process_group_message(
+                    _make_group_msg(message_id="m_orig", sender_id="u1", timestamp=t0, text=url),
+                    index_only=True,
+                )
+                # 第 1 次撞车：正常出警
+                first_hit = await plugin1.process_group_message(
+                    _make_group_msg(message_id="m_rep1", sender_id="u2", timestamp=t0 + 7200, text=url)
+                )
+                assert first_hit is not None
+                self.assertTrue(first_hit["triggered"])
+
+                # 群冷却清零后，同进程 2 小时后再撞同一历史原消息 -> 被 event_dedup 拦截
+                plugin1._group_last_roast.clear()
+                second_hit = await plugin1.process_group_message(
+                    _make_group_msg(message_id="m_rep2", sender_id="u3", timestamp=t0 + 14400, text=url)
+                )
+                assert second_hit is not None
+                self.assertFalse(second_hit["triggered"])
+                self.assertEqual(second_hit["reason"], "event_dedup")
+            finally:
+                await plugin1.on_unload()
+
+            # 模拟重启：全新 MarsDetectorPlugin 实例打开同一 SQLite 目录
+            ctx2 = _FakeNativeCtx(self._tmp)
+            cfg2 = MarsDetectorConfig()
+            cfg2.scope.mode = "all"
+            cfg2.roast.planner_first = False
+            cfg2.roast.event_dedup_seconds = 0
+            plugin2 = self._build_plugin(ctx2, cfg=cfg2)
+            try:
+                await plugin2.on_load()
+                after_restart = await plugin2.process_group_message(
+                    _make_group_msg(message_id="m_rep3", sender_id="u4", timestamp=t0 + 21600, text=url)
+                )
+                assert after_restart is not None
+                self.assertFalse(after_restart["triggered"])
+                self.assertEqual(after_restart["reason"], "event_dedup")
+                self.assertEqual(len(ctx2.sent_hybrids), 0)
+
+                # 切换为有限时间 event_dedup_seconds=60，并把已记录时间拨回 120 秒前 -> 过期后允许再次出警
+                cfg2.roast.event_dedup_seconds = 60
+                for key in list(plugin2._event_last_roast.keys()):
+                    plugin2._event_last_roast[key] = time.time() - 120.0
+                after_expiry = await plugin2.process_group_message(
+                    _make_group_msg(message_id="m_rep4", sender_id="u5", timestamp=t0 + 28800, text=url)
+                )
+                assert after_expiry is not None
+                self.assertTrue(after_expiry["triggered"])
+
+                # prune_session 清理过期原消息时同步清理 mars_roasted_events
+                store = plugin2._ensure_store()
+                self.assertGreaterEqual(len(store.load_roasted_events()), 1)
+                store.prune_session("s_group_1", max_age_seconds=60.0, max_records=100, now=t0 + 100000)
+                self.assertEqual(store.load_roasted_events(), [])
+            finally:
+                await plugin2.on_unload()
 
         asyncio.run(_run())
 

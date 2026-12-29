@@ -223,10 +223,16 @@ class RoastSection(PluginConfigBase):
         description="同一个群两次火星吐槽之间的最短冷却秒数",
     )
     event_dedup_seconds: int = Field(
-        default=3600,
-        ge=60,
-        le=86400,
-        description="同一条历史原消息被触发吐槽后，多少秒内不再重复吐槽",
+        default=0,
+        ge=0,
+        le=2592000,
+        description="同一条历史原消息被触发吐槽后，多少秒内不再重复吐槽（0 表示同一条情报永久只出警一次，重启不丢失）",
+    )
+    followup_hold_seconds: float = Field(
+        default=60.0,
+        ge=0.0,
+        le=300.0,
+        description="纯图/带图/链接初步命中火星时，挂起等待同一发送者补发说明、提问或感慨的最长秒数（0 表示不挂起）",
     )
     observe_only: bool = Field(
         default=False,

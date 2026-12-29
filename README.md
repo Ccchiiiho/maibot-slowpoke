@@ -16,11 +16,11 @@
 
 2. **开箱兼容与防扰民**
    - 同时兼容 MaiBot 默认无标签 VLM 描述与带 `【分类】` 前缀的自定义识图提示词（自动剥离截图中的手机状态栏/平台按钮/水印等 UI 壳子后入向量与精判，并自动排除 `插图/COS/壁纸/梗图/照片/动画/不确定` 的文本向量召回以防泛化误报）。
-   - 严格按 `session_id` 跨群隔离，内置最小时间差（默认 30 分钟）、同人短时豁免（默认 2 小时）、单群冷却（默认 180 秒）、同事件去重（默认 3600 秒）、纯观察模式（`observe_only`）以及可选的 `frequency_adjust == 0` 静默联动。
+   - 严格按 `session_id` 跨群隔离，内置最小时间差（默认 30 分钟）、同人短时豁免（默认 2 小时）、单群冷却（默认 180 秒）、同事件持久化去重（默认每条情报本群只出警一次，重启不丢失）、裸图/裸链命中挂起等追话判意图（默认 60 秒）、纯观察模式（`observe_only`）以及可选的 `frequency_adjust == 0` 静默联动。
 
 ## 场景示例
 
-以下按默认生产配置（`min_age_minutes=30`、`ignore_same_sender_hours=2`、`group_cooldown_seconds=180`、`event_dedup_seconds=3600`、`decision.enabled=true`）说明常见群聊场景的实际行为：
+以下按默认生产配置（`min_age_minutes=30`、`ignore_same_sender_hours=2`、`group_cooldown_seconds=180`、`event_dedup_seconds=0`、`followup_hold_seconds=60`、`decision.enabled=true`）说明常见群聊场景的实际行为：
 
 | 场景 | 结果 | 原因 |
 |---|---|---|
@@ -36,9 +36,10 @@
 | A 发某作品定档新闻 → 2 小时后 B 发新 PV / 追加声优 | ❌ 不提醒 | Decision 判为同事件新进展（`same_event_new_update`） |
 | A 发某角色情报 → 2 小时后 B 聊同一部作品的其他剧情 | ❌ 不提醒 | Decision 判为同主题日常讨论（`same_topic_discussion`） |
 | A 发旧闻/老梗 → 2 天后 B 主动引用玩旧梗、翻旧账 | ❌ 不提醒 | Decision 判为主动回顾玩梗（`callback_or_quote`） |
+| A 发旧情报截图 → 2 小时后 B 发同情报图并在 1 分钟内追问「人设是谁」或感慨讨论 | ❌ 不提醒 | 裸图/带图命中先挂起收集同发送者追话，经细节提问快路径或 Decision 判定非搬运意图后撤警 |
 | A 发【插图】/【壁纸】/【COS】→ 2 小时后 B 发另一张相似画风图 | ❌ 不提醒 | 命中 `skip_vector_image_categories`，不进文本向量仅保留哈希查重 |
 | A 群发过新闻 → 2 小时后 B 群有人发同一条 | ❌ 不提醒 | 严格按 `session_id` 跨群隔离，互不串群 |
-| 刚触发过火星吐槽 → 1 分钟后同群又有人火星 | ❌ 不提醒 | 处于单群冷却（`< 180 秒`）或同事件去重窗（`< 3600 秒`） |
+| 刚触发过火星吐槽 → 1 分钟后同群又有人火星，或 2 小时后再撞同一条已出警情报 | ❌ 不提醒 | 处于单群冷却（`< 180 秒`）或已触发持久化同事件去重（`event_dedup_seconds=0` 时每条情报只出警一次） |
 | A 发纯表情包 → 群友多人复读 | ❌ 不记录 | 纯表情包自动过滤，不写入索引 |
 | A 发 `"?"` / `"哈哈"` / `"签到"` / `"666"` 等短句或水群口癖 | ❌ 不记录 | 过滤水群词且未达最小有效字数（`< 12 字`） |
 | A 发 `"/火星救援"` / `"/帮助"` 或群消息撤回等系统通知 | ❌ 不记录 | 命令消息、系统通知与机器人自发消息自动跳过 |
@@ -103,6 +104,7 @@ allow_users = ["qq:你的QQ号"]
 - `detection.image_wait_seconds`：新图实时等待宿主 VLM 描述的最长秒数（默认 `15.0`），超窗自动转为后台懒补录。
 - `decision.provider` / `api_base` / `api_key` / `model`：切换 Decision 精判后端，`api_base` 默认留空以自动匹配所选 provider 的官方端点；`api_key` 支持直填或 `env:环境变量名`（留空自动读取对应环境变量）。
 - `roast.model_name` / `task_name`：配置吐槽使用的轻量模型（默认跟随 `fast_model`，不占用主 Replyer）。
+- `roast.followup_hold_seconds` / `event_dedup_seconds`：裸图/裸链命中后挂起等待同一发送者补发提问或感慨的秒数（默认 `60.0`，`0` 关闭挂起）；同事件去重秒数（默认 `0` 表示每条历史情报本群只出警一次并持久化落库）。
 
 ## 能力权限说明
 
@@ -127,7 +129,8 @@ allow_users = ["qq:你的QQ号"]
 
 - **仅限群聊与严格跨群隔离**：私聊消息自动忽略；所有历史索引、查重、冷却与去重均严格按 `session_id` 隔离，A 群发过的内容在 B 群不会触发火星。
 - **自动过滤对象**：自动跳过机器人自发消息、系统/撤回通知（`is_notify`、`notice-`、`[事件-`）、命令消息（含 `is_command`）、纯表情包与常见水群口癖（如 `草/哈哈/666/nb` 等）；纯文本在去掉裸 URL 后需达到 `min_text_length`（默认 12 字）才入向量索引。不会改写原消息的 `@` 组件，不影响宿主多机器人提及校验。
-- **时间窗、冷却与内存态限制**：仅比对 `[min_age_minutes, max_age_days]`（默认 30 分钟 ~ 14 天）内的同群记录；同发送者在 `ignore_same_sender_hours`（默认 2 小时）内重发自己的内容不判火星；触发吐槽后受 `group_cooldown_seconds`（默认 180 秒）与 `event_dedup_seconds`（默认 3600 秒）限制，吐槽模型返回空结果时也会施加最长 60 秒短冷却。**冷却与事件去重状态仅保存在内存中，插件重载或进程重启后会清零。**
+- **时间窗、冷却与去重持久化**：仅比对 `[min_age_minutes, max_age_days]`（默认 30 分钟 ~ 14 天）内的同群记录；同发送者在 `ignore_same_sender_hours`（默认 2 小时）内重发自己的内容不判火星；触发吐槽后受 `group_cooldown_seconds`（默认 180 秒，内存态）与 `event_dedup_seconds`（默认 `0`，按 `(session_id, origin_entry_id)` 持久化在 SQLite，重启不丢）限制，吐槽模型返回空结果时也会施加最长 60 秒短冷却。
+- **裸图/链接挂起与意图复核**：裸图、裸链或仅配语气词的媒体消息初步命中火星后，先挂起等待最多 `followup_hold_seconds`（默认 60 秒，不占用群锁与主工作槽）；若同一发送者在窗口内补发细节提问或感慨点评，结合同条附言与追话走快速提问过滤或 Decision 复核撤警，避免借旧图发问时误出警。
 - **VLM 耗时、并发预算与懒补录**：L0（URL / SHA-256 / dHash）0ms 即时执行；新图无缓存时宿主后台 VLM 通常耗时数秒，插件在独立等待池（并发上限 16，与 4 槽主工作池隔离，后台任务上限 128）内最多实时等待 `image_wait_seconds`（默认 15 秒）。超窗后不死等，由后续消息或 `maisaka.planner.before_request` 在宿主视觉刷新后自动执行零轮询懒补录（仅回看近 2 小时、单批最多 6 条、同群 15 秒节流）。**懒补录仅补齐历史索引与向量以供后续检测，不会事后倒追补发旧吐槽。**
 - **图片合规、拒答与大文件约束**：`Images.is_banned=True` 的封禁图片直接跳过；VLM 拒答图片（如安全拒答话术）仍保留 L0 SHA-256 / dHash 精确查重，但跳过 L1 语义向量与文本摘要；单图超过 16 MiB 或 2500 万像素不计算 dHash；`image.get_by_hash` 受宿主 RPC 单帧预算限制，读取失败时仅在同机且通过 `data/images` 路径穿越校验的前提下回退本地读盘（独立容器/跨机部署若 `image.get_by_hash` 超帧则该大图跳过 dHash）。
 - **URL 与消息结构覆盖边界**：L0 URL 归一化支持 B 站 BV/av、X/Twitter/fxtwitter/vxtwitter/fixupx、知乎问答，自动去除常见追踪参数并保留 `page`/`post_id`/`pid` 等业务参数，同时提取图转文内的 URL 与 BV 号。**当前不展开 `b23.tv` 等短链跳转，也不解析合并转发消息与 QQ JSON 分享卡片内部链接。**

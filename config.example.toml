@@ -68,5 +68,8 @@ fallback_to_template = false
 set_reply = true
 sync_to_maisaka_history = true
 group_cooldown_seconds = 180
-event_dedup_seconds = 3600
+# 0 表示同一条历史情报本群只出警一次（持久化落库，重启不丢失）；填正数则按秒数限时去重
+event_dedup_seconds = 0
+# 纯图 / 裸链初步命中火星时挂起等待同一发送者补发提问或感慨的最长秒数（0 表示不挂起）
+followup_hold_seconds = 60.0
 observe_only = false

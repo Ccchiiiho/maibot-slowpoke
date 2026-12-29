@@ -174,6 +174,15 @@ class MarsStore:
                 enabled INTEGER NOT NULL,
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mars_roasted_events (
+                session_id TEXT NOT NULL,
+                entry_id INTEGER NOT NULL,
+                roasted_at REAL NOT NULL,
+                PRIMARY KEY (session_id, entry_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mars_roasted_events_at
+                ON mars_roasted_events (roasted_at);
             """
         )
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(mars_entries)").fetchall()}
@@ -760,6 +769,10 @@ class MarsStore:
                     placeholders = ",".join("?" for _ in chunk)
                     conn.execute(f"DELETE FROM mars_url_index WHERE entry_id IN ({placeholders})", chunk)
                     conn.execute(f"DELETE FROM mars_hash_index WHERE entry_id IN ({placeholders})", chunk)
+                    conn.execute(
+                        f"DELETE FROM mars_roasted_events WHERE session_id = ? AND entry_id IN ({placeholders})",
+                        [session_id, *chunk],
+                    )
                     conn.execute(f"DELETE FROM mars_entries WHERE id IN ({placeholders})", chunk)
                 conn.commit()
                 return len(to_delete)
@@ -825,3 +838,43 @@ class MarsStore:
         if cached is not None:
             return dict(cached)
         return self.preload_group_overrides()
+
+    def load_roasted_events(self, limit: int = 4096) -> list[tuple[str, int, float]]:
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                """
+                SELECT session_id, entry_id, roasted_at
+                FROM (
+                    SELECT session_id, entry_id, roasted_at
+                    FROM mars_roasted_events
+                    ORDER BY roasted_at DESC
+                    LIMIT ?
+                )
+                ORDER BY roasted_at ASC
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [(str(r["session_id"]), int(r["entry_id"]), float(r["roasted_at"])) for r in rows]
+
+    def record_roasted_event(self, session_id: str, entry_id: int, roasted_at: float) -> None:
+        sid = str(session_id or "").strip()
+        eid = int(entry_id or 0)
+        if not sid or eid <= 0:
+            return
+        with self._lock:
+            conn = self._ensure_conn()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO mars_roasted_events (session_id, entry_id, roasted_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(session_id, entry_id) DO UPDATE SET
+                        roasted_at = excluded.roasted_at
+                    """,
+                    (sid, eid, float(roasted_at)),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise

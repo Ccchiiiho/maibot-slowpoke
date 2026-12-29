@@ -23,6 +23,7 @@ import copy
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+import re
 import time
 from typing import Any, Optional, Sequence, Tuple
 
@@ -51,9 +52,11 @@ from .features import (
     has_image_segments,
     is_cross_language_pair,
     is_emoji_only_message,
+    is_filler_text,
     is_mars_command,
     looks_like_command,
     pack_vector,
+    strip_at_mentions,
     strip_ui_chrome_for_embedding,
 )
 from .image_reader import (
@@ -69,7 +72,10 @@ from .roaster import MarsFactCard, MarsRoaster
 from .store import MarsEntry, MarsStore
 
 _MAX_PROCESSED_CACHE = 2048
-_MAX_EVENT_DEDUP_CACHE = 1024
+_MAX_EVENT_DEDUP_CACHE = 4096
+_MAX_SENDER_TEXT_KEYS = 512
+_MAX_SENDER_TEXTS_PER_KEY = 12
+_SENDER_TEXT_TTL_SECONDS = 600.0
 _MAX_BG_TASKS = 128
 _MAX_PENDING_SESSIONS = 256
 _MAX_SKIPPED_BACKFILL_IDS = 1024
@@ -82,6 +88,38 @@ _RECENT_ROAST_TTL_SECONDS = 90.0
 _PLANNER_NOTE_ITEM_ID = "slowpoke:recent_roast_notice"
 _MAIN_PLANNER_TOOL_NAMES = frozenset({"wait", "reply", "reply_voice", "tool_search"})
 _PRUNE_INTERVAL = 20
+
+_COMMENTARY_URL_RE = re.compile(r"https?://[^\s<>\"'\]）)】]+|\bBV1[0-9A-Za-z]{9}\b", re.I)
+_COMMENTARY_PLACEHOLDER_RE = re.compile(r"\[(?:图片|表情包|动画表情|语音|视频|文件)(?:[：:,，][^\]]*)?\]")
+_MEDIA_CONTEXT_QUESTION_RE = re.compile(
+    r"(?:"
+    r"是谁|哪位|哪个|哪家|哪集|哪话|哪部|哪一[集话部季期张个]|哪儿|哪里|在哪|"
+    r"什么时候|啥时候|几点|几月|哪天|多久|多少(?:集|话|钱)?|"
+    r"怎么(?:没|不|会|这|变|换|改|画|做|写|弄|看|买|下|找)|"
+    r"为啥(?:没|不|换|改|这)|为什么(?:没|不|换|改|这)|"
+    r"啥意思|什么意思|叫什么|叫啥|求(?:原图|出处|链接|来源|名字|片名|画师|资源)|"
+    r"(?:行不行|靠谱吗|稳不稳|稳吗|怎么样|咋样|好看吗|好玩吗|值得看吗|能行吗)"
+    r")",
+    re.I,
+)
+
+
+def _extract_commentary_text(plain_text: str) -> str:
+    """提取发送者除 @、占位符与原始链接/BV 号外的附言或后续说明文本。"""
+    cleaned = strip_at_mentions(plain_text)
+    if not cleaned:
+        return ""
+    cleaned = _COMMENTARY_PLACEHOLDER_RE.sub(" ", cleaned)
+    cleaned = _COMMENTARY_URL_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _is_context_question_commentary(text: str) -> bool:
+    """高确定性判断：发送者附言/追话明显是在借旧图或旧链接提问具体细节（如“人设是谁”“监督行不行”）。"""
+    cleaned = _extract_commentary_text(text)
+    if not cleaned or native_memory.looks_like_news_share(cleaned):
+        return False
+    return bool(_MEDIA_CONTEXT_QUESTION_RE.search(cleaned))
 
 
 def _is_main_planner_request(tool_definitions: Any) -> bool:
@@ -124,6 +162,22 @@ class _Candidate:
     match_kind: str
     score_desc: str
     deterministic: bool = False
+
+
+@dataclass(frozen=True)
+class _SenderTextRecord:
+    message_id: str
+    msg_ts: float
+    mono: float
+    text: str
+
+
+@dataclass
+class _PendingHold:
+    anchor_mid: str
+    anchor_ts: float
+    anchor_mono: float
+    wakeup: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 def _unwrap_dict(raw: Any) -> dict[str, Any]:
@@ -251,6 +305,9 @@ class MarsDetectorPlugin(MaiBotPlugin):
         self._group_last_roast: dict[str, float] = {}
         self._group_last_verification: dict[str, float] = {}
         self._event_last_roast: OrderedDict[tuple[str, int], float] = OrderedDict()
+        self._event_dedup_loaded: bool = False
+        self._sender_recent_texts: OrderedDict[tuple[str, str], list[_SenderTextRecord]] = OrderedDict()
+        self._pending_holds: dict[tuple[str, str], list[_PendingHold]] = {}
         self._session_insert_counts: dict[str, int] = {}
         self._sessions_with_pending_images: OrderedDict[str, float] = OrderedDict()
         self._backfill_running: set[str] = set()
@@ -274,6 +331,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
             "observed_only": 0,
             "skipped_cooldown": 0,
             "skipped_quiet": 0,
+            "skipped_intent": 0,
         }
 
     @property
@@ -315,6 +373,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
     async def on_load(self) -> None:
         store = self._ensure_store()
         await asyncio.to_thread(store.preload_group_overrides)
+        await self._ensure_event_dedup_loaded()
         self._ensure_image_reader()
         await self._load_identity()
         await self._rebuild_decision_client()
@@ -477,7 +536,21 @@ class MarsDetectorPlugin(MaiBotPlugin):
         if not self._mark_processed(session_id, message_id):
             return {}
 
-        self._dispatch(copy.deepcopy(message))
+        recv_mono = time.monotonic()
+        commentary = _extract_commentary_text(plain_text)
+        if commentary and sender_id:
+            self._record_sender_followup(
+                session_id,
+                sender_id,
+                message_id,
+                _parse_timestamp(message.get("timestamp")),
+                commentary,
+                now_mono=recv_mono,
+            )
+
+        copied = copy.deepcopy(message)
+        copied["_mars_recv_mono"] = recv_mono
+        self._dispatch(copied)
         if session_id in self._sessions_with_pending_images:
             self._schedule_lazy_backfill(session_id)
         return {}
@@ -689,7 +762,18 @@ class MarsDetectorPlugin(MaiBotPlugin):
         if looks_like_command(plain_text) or is_emoji_only_message(message):
             return None
 
+        proc_start_mono = float(message.get("_mars_recv_mono") or time.monotonic())
         msg_ts = _parse_timestamp(message.get("timestamp"))
+        sender_commentary = _extract_commentary_text(plain_text)
+        if not index_only and sender_commentary and sender_id:
+            self._record_sender_followup(
+                session_id,
+                sender_id,
+                message_id,
+                msg_ts,
+                sender_commentary,
+                now_mono=proc_start_mono,
+            )
         dcfg = self.cfg.detection
         store = self._ensure_store()
         min_ts = msg_ts - float(dcfg.max_age_days) * 86400.0
@@ -1060,16 +1144,69 @@ class MarsDetectorPlugin(MaiBotPlugin):
             confirmed: Optional[_Candidate] = None
             decision_prob = 1.0
             decision_label = "deterministic"
+            is_media_or_link = has_images or bool(urls)
+            existing_followups = (
+                [
+                    rec.text
+                    for rec in self._collect_sender_followups(
+                        session_id,
+                        sender_id,
+                        anchor_mid=message_id,
+                        anchor_ts=msg_ts,
+                        anchor_mono=proc_start_mono,
+                        max_window_seconds=float(self.cfg.roast.followup_hold_seconds),
+                    )
+                ]
+                if is_media_or_link and sender_id
+                else []
+            )
+            already_verified_followups: tuple[str, ...] = ()
+
+            if is_media_or_link and (deterministic_hit is not None or review_candidates):
+                initial_texts = ([sender_commentary] if sender_commentary else []) + existing_followups
+                if initial_texts and _is_context_question_commentary("\n".join(initial_texts)):
+                    self._stats["skipped_intent"] += 1
+                    hit_kind = (
+                        deterministic_hit.match_kind
+                        if deterministic_hit is not None
+                        else review_candidates[0].match_kind
+                    )
+                    self._log_info(
+                        "火星出警已撤回（附言/追话为细节提问） session=%s msg=%s",
+                        session_id[:16],
+                        message_id[:16],
+                    )
+                    return {"triggered": False, "reason": "non_share_intent", "match_kind": hit_kind}
 
             if deterministic_hit is not None:
-                if self.cfg.decision.verify_deterministic_hits and self._decision_client is not None:
+                need_intent_decision = (
+                    is_media_or_link
+                    and bool(sender_commentary or existing_followups)
+                    and self.cfg.decision.enabled
+                    and self._decision_client is not None
+                )
+                if (
+                    self.cfg.decision.verify_deterministic_hits or need_intent_decision
+                ) and self._decision_client is not None:
                     confirmed, decision_label, decision_prob = await self._verify_with_decision(
                         current_sender=sender_name,
                         current_summary=summary_text,
                         current_image_hashes=image_hashes,
                         msg_ts=msg_ts,
                         candidates=[deterministic_hit],
+                        sender_text=sender_commentary,
+                        followup_texts=existing_followups,
                     )
+                    already_verified_followups = tuple(existing_followups)
+                    if confirmed is None and need_intent_decision and not self.cfg.decision.verify_deterministic_hits:
+                        self._stats["skipped_intent"] += 1
+                        return {
+                            "triggered": False,
+                            "reason": "non_share_intent",
+                            "match_kind": deterministic_hit.match_kind,
+                            "label": decision_label,
+                            "probability": decision_prob,
+                        }
                 else:
                     confirmed = deterministic_hit
             elif review_candidates:
@@ -1080,13 +1217,82 @@ class MarsDetectorPlugin(MaiBotPlugin):
                         current_image_hashes=image_hashes,
                         msg_ts=msg_ts,
                         candidates=review_candidates[: max(1, int(dcfg.vector_top_k))],
+                        sender_text=sender_commentary if is_media_or_link else "",
+                        followup_texts=existing_followups if is_media_or_link else (),
                     )
+                    already_verified_followups = tuple(existing_followups)
 
         if confirmed is None:
             return None
 
-        # 相同事件合并，不同事件在同群依次检查实际投递后的冷却。
+        await self._ensure_event_dedup_loaded()
         dedup_key = (session_id, confirmed.entry.entry_id)
+        if dedup_key in self._active_events:
+            return {"triggered": False, "reason": "event_pending", "match_kind": confirmed.match_kind}
+        if self._is_event_deduped(dedup_key, time.time()):
+            self._stats["skipped_cooldown"] += 1
+            return {"triggered": False, "reason": "event_dedup", "match_kind": confirmed.match_kind}
+
+        # 5.5 裸图 / 裸链 / 语气词配图命中先挂起等待同一发送者补发说明或提问，再复核意图
+        hold_seconds = float(self.cfg.roast.followup_hold_seconds)
+        should_hold = (
+            hold_seconds > 0.0
+            and is_media_or_link
+            and bool(sender_id)
+            and (not sender_commentary or is_filler_text(sender_commentary))
+        )
+        if should_hold:
+            followup_texts = await self._wait_followup_hold(
+                session_id=session_id,
+                group_id=group_id,
+                sender_id=sender_id,
+                anchor_mid=message_id,
+                anchor_ts=msg_ts,
+                anchor_mono=proc_start_mono,
+                sender_commentary=sender_commentary,
+                hold_seconds=hold_seconds,
+            )
+            if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id):
+                return None
+            if followup_texts and tuple(followup_texts) != already_verified_followups:
+                combined_commentary = "\n".join(([sender_commentary] if sender_commentary else []) + followup_texts)
+                if _is_context_question_commentary(combined_commentary):
+                    self._stats["skipped_intent"] += 1
+                    self._log_info(
+                        "火星出警已撤回（后续细节提问） session=%s msg=%s",
+                        session_id[:16],
+                        message_id[:16],
+                    )
+                    return {"triggered": False, "reason": "non_share_intent", "match_kind": confirmed.match_kind}
+                if self.cfg.decision.enabled and self._decision_client is not None:
+                    rechecked, new_label, new_prob = await self._verify_with_decision(
+                        current_sender=sender_name,
+                        current_summary=summary_text,
+                        current_image_hashes=image_hashes,
+                        msg_ts=msg_ts,
+                        candidates=[confirmed],
+                        sender_text=sender_commentary,
+                        followup_texts=followup_texts,
+                    )
+                    if rechecked is None:
+                        self._stats["skipped_intent"] += 1
+                        self._log_info(
+                            "火星出警已撤回（追话后 Decision 复判为 %s, prob=%.2f） session=%s msg=%s",
+                            new_label,
+                            new_prob,
+                            session_id[:16],
+                            message_id[:16],
+                        )
+                        return {
+                            "triggered": False,
+                            "reason": "non_share_intent",
+                            "match_kind": confirmed.match_kind,
+                            "label": new_label,
+                            "probability": new_prob,
+                        }
+                    confirmed, decision_label, decision_prob = rechecked, new_label, new_prob
+
+        # 相同事件合并，不同事件在同群依次检查实际投递后的冷却。
         if dedup_key in self._active_events:
             return {"triggered": False, "reason": "event_pending", "match_kind": confirmed.match_kind}
         self._active_events.add(dedup_key)
@@ -1099,14 +1305,14 @@ class MarsDetectorPlugin(MaiBotPlugin):
         try:
             # 6. L3 冷却 / 事件去重 / 原生频率静默检查 + 人设吐槽
             now_mono = time.monotonic()
+            now_wall = time.time()
             rcfg = self.cfg.roast
             last_group = self._group_last_roast.get(session_id, 0.0)
             if last_group > 0 and now_mono - last_group < float(rcfg.group_cooldown_seconds):
                 self._stats["skipped_cooldown"] += 1
                 return {"triggered": False, "reason": "group_cooldown", "match_kind": confirmed.match_kind}
 
-            last_event = self._event_last_roast.get(dedup_key, 0.0)
-            if last_event > 0 and now_mono - last_event < float(rcfg.event_dedup_seconds):
+            if self._is_event_deduped(dedup_key, now_wall):
                 self._stats["skipped_cooldown"] += 1
                 return {"triggered": False, "reason": "event_dedup", "match_kind": confirmed.match_kind}
 
@@ -1135,7 +1341,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
 
             if rcfg.observe_only:
                 self._stats["observed_only"] += 1
-                self._record_event_dedup(dedup_key, now_mono)
+                await self._record_event_dedup_async(dedup_key, now_wall, persist=False)
                 self._log_info(
                     "[仅观察] 火星命中 session=%s kind=%s label=%s prob=%.2f elapsed=%s",
                     session_id[:16],
@@ -1168,7 +1374,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                         turn.phase = "fallback"
                 await self._wait_main(turn)
                 if turn.phase == "sent":
-                    return self._main_delivered(dedup_key)
+                    return await self._main_delivered(dedup_key)
             if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id) or self.cfg.roast.observe_only:
                 return None
             roast_text = await self._roaster.generate(self.ctx, rcfg, fact, logger=self._logger())
@@ -1189,11 +1395,12 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 if turn.phase not in {"sent", "fallback"} and turn.changed.is_set():
                     await self._wait_main(turn)
                 if turn.phase == "sent":
-                    return self._main_delivered(dedup_key)
+                    return await self._main_delivered(dedup_key)
                 if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id) or self.cfg.roast.observe_only:
                     return None
                 turn.phase = "sending"
             now_mono = time.monotonic()
+            now_wall = time.time()
             sent = await self._send_roast(session_id, roast_text, reply_message_id=message_id)
             self._log_info(
                 "火星命中 session=%s kind=%s label=%s prob=%.2f elapsed=%s sent=%s",
@@ -1207,7 +1414,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
             if sent:
                 self._stats["roasts_sent"] += 1
                 self._group_last_roast[session_id] = now_mono
-                self._record_event_dedup(dedup_key, now_mono)
+                await self._record_event_dedup_async(dedup_key, now_wall, persist=True)
                 note_summary = f"回复目标 {_display_id(message_id)}，本群{format_elapsed_zh(elapsed)}已讨论"
                 if fact.origin_summary:
                     note_summary += f"，内容：{fact.origin_summary[:60]}"
@@ -1226,10 +1433,10 @@ class MarsDetectorPlugin(MaiBotPlugin):
             lock.release()
             self._active_events.discard(dedup_key)
 
-    def _main_delivered(self, key: tuple[str, int]) -> dict[str, Any]:
-        now = time.monotonic()
-        self._group_last_roast[key[0]] = now
-        self._record_event_dedup(key, now)
+    async def _main_delivered(self, key: tuple[str, int]) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        self._group_last_roast[key[0]] = now_mono
+        await self._record_event_dedup_async(key, time.time(), persist=True)
         return {"triggered": False, "reason": "main_reply"}
 
     def _is_public_question(self, message: dict[str, Any], text: str) -> bool:
@@ -1620,11 +1827,163 @@ class MarsDetectorPlugin(MaiBotPlugin):
         )
         return MarsRoaster.extract_raw_text(retry_res)
 
-    def _record_event_dedup(self, key: tuple[str, int], now_mono: float) -> None:
-        self._event_last_roast[key] = now_mono
+    def _record_sender_followup(
+        self,
+        session_id: str,
+        sender_id: str,
+        message_id: str,
+        msg_ts: float,
+        text: str,
+        *,
+        now_mono: float | None = None,
+    ) -> None:
+        if not session_id or not sender_id or not message_id or not text:
+            return
+        current_mono = time.monotonic() if now_mono is None else float(now_mono)
+        key = (session_id, sender_id)
+        records = self._sender_recent_texts.get(key)
+        if records is None:
+            records = []
+            self._sender_recent_texts[key] = records
+        cutoff = current_mono - _SENDER_TEXT_TTL_SECONDS
+        records[:] = [r for r in records if r.mono >= cutoff]
+        if any(r.message_id == message_id for r in records):
+            return
+        records.append(_SenderTextRecord(message_id=message_id, msg_ts=float(msg_ts), mono=current_mono, text=text[:300]))
+        if len(records) > _MAX_SENDER_TEXTS_PER_KEY:
+            del records[: len(records) - _MAX_SENDER_TEXTS_PER_KEY]
+        self._sender_recent_texts.move_to_end(key)
+        while len(self._sender_recent_texts) > _MAX_SENDER_TEXT_KEYS:
+            self._sender_recent_texts.popitem(last=False)
+        for waiter in self._pending_holds.get(key, ()):
+            if message_id != waiter.anchor_mid and float(msg_ts) >= waiter.anchor_ts - 1.0:
+                waiter.wakeup.set()
+
+    def _collect_sender_followups(
+        self,
+        session_id: str,
+        sender_id: str,
+        *,
+        anchor_mid: str,
+        anchor_ts: float,
+        anchor_mono: float,
+        max_window_seconds: float,
+    ) -> list[_SenderTextRecord]:
+        records = self._sender_recent_texts.get((session_id, sender_id))
+        if not records:
+            return []
+        max_ts = anchor_ts + max(float(max_window_seconds) + 30.0, 120.0)
+        matched = [
+            r
+            for r in records
+            if r.message_id != anchor_mid
+            and r.mono >= anchor_mono
+            and (anchor_ts - 1.0) <= r.msg_ts <= max_ts
+        ]
+        return matched[-6:]
+
+    async def _wait_followup_hold(
+        self,
+        *,
+        session_id: str,
+        group_id: str,
+        sender_id: str,
+        anchor_mid: str,
+        anchor_ts: float,
+        anchor_mono: float,
+        sender_commentary: str,
+        hold_seconds: float,
+    ) -> list[str]:
+        """挂起等待同一发送者在窗口内补发文字；收到明确提问立刻结束，收到其他追话短静默后合并复判。"""
+        key = (session_id, sender_id)
+        waiter = _PendingHold(anchor_mid=anchor_mid, anchor_ts=anchor_ts, anchor_mono=anchor_mono)
+        bucket = self._pending_holds.setdefault(key, [])
+        bucket.append(waiter)
+        hold_deadline = anchor_mono + max(0.0, float(hold_seconds))
+        settle_seconds = min(8.0, max(0.05, float(hold_seconds) * 0.25))
+        try:
+            while True:
+                if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id):
+                    return []
+                followups = self._collect_sender_followups(
+                    session_id,
+                    sender_id,
+                    anchor_mid=anchor_mid,
+                    anchor_ts=anchor_ts,
+                    anchor_mono=anchor_mono,
+                    max_window_seconds=hold_seconds,
+                )
+                now_mono = time.monotonic()
+                if followups:
+                    combined = "\n".join(([sender_commentary] if sender_commentary else []) + [r.text for r in followups])
+                    if _is_context_question_commentary(combined):
+                        return [r.text for r in followups]
+                    wait_until = min(hold_deadline, followups[-1].mono + settle_seconds)
+                else:
+                    wait_until = hold_deadline
+                remaining = wait_until - now_mono
+                if remaining <= 0.0:
+                    return [r.text for r in followups]
+                waiter.wakeup.clear()
+                after_clear = self._collect_sender_followups(
+                    session_id,
+                    sender_id,
+                    anchor_mid=anchor_mid,
+                    anchor_ts=anchor_ts,
+                    anchor_mono=anchor_mono,
+                    max_window_seconds=hold_seconds,
+                )
+                if len(after_clear) != len(followups):
+                    continue
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(waiter.wakeup.wait(), timeout=remaining)
+        finally:
+            active = self._pending_holds.get(key)
+            if active is not None:
+                with contextlib.suppress(ValueError):
+                    active.remove(waiter)
+                if not active:
+                    self._pending_holds.pop(key, None)
+
+    async def _ensure_event_dedup_loaded(self) -> None:
+        if self._event_dedup_loaded:
+            return
+        store = self._ensure_store()
+        rows = await asyncio.to_thread(store.load_roasted_events, _MAX_EVENT_DEDUP_CACHE)
+        self._event_dedup_loaded = True
+        for sid, eid, ts in rows:
+            key = (sid, eid)
+            if key not in self._event_last_roast:
+                self._event_last_roast[key] = ts
+        while len(self._event_last_roast) > _MAX_EVENT_DEDUP_CACHE:
+            self._event_last_roast.popitem(last=False)
+
+    def _is_event_deduped(self, key: tuple[str, int], now_wall: float) -> bool:
+        last_event = self._event_last_roast.get(key, 0.0)
+        if last_event <= 0.0:
+            return False
+        dedup_sec = int(self.cfg.roast.event_dedup_seconds)
+        if dedup_sec <= 0:
+            return True
+        return (now_wall - last_event) < float(dedup_sec)
+
+    def _record_event_dedup(self, key: tuple[str, int], now_wall: float) -> None:
+        self._event_last_roast[key] = now_wall
         self._event_last_roast.move_to_end(key)
         while len(self._event_last_roast) > _MAX_EVENT_DEDUP_CACHE:
             self._event_last_roast.popitem(last=False)
+
+    async def _record_event_dedup_async(
+        self,
+        key: tuple[str, int],
+        now_wall: float,
+        *,
+        persist: bool = True,
+    ) -> None:
+        self._record_event_dedup(key, now_wall)
+        if persist:
+            store = self._ensure_store()
+            await asyncio.to_thread(store.record_roasted_event, key[0], key[1], now_wall)
 
     def _record_recent_roast(self, session_id: str, now_mono: float, summary: str, target: str = "") -> None:
         self._recent_roasts[session_id] = (now_mono, summary, target)
@@ -1815,6 +2174,8 @@ class MarsDetectorPlugin(MaiBotPlugin):
         current_image_hashes: Sequence[str] = (),
         msg_ts: float,
         candidates: list[_Candidate],
+        sender_text: str = "",
+        followup_texts: Sequence[str] = (),
     ) -> tuple[Optional[_Candidate], str, float]:
         client = self._decision_client
         if client is None or not candidates:
@@ -1841,11 +2202,19 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 }
             )
 
+        current_payload: dict[str, Any] = {
+            "sender": current_sender,
+            "summary": resolved_current[:600],
+        }
+        clean_sender_text = str(sender_text or "").strip()
+        if clean_sender_text:
+            current_payload["sender_text"] = clean_sender_text[:300]
+        clean_followups = [str(t or "").strip()[:300] for t in followup_texts if str(t or "").strip()]
+        if clean_followups:
+            current_payload["followup_texts"] = clean_followups[:5]
+
         state = {
-            "current": {
-                "sender": current_sender,
-                "summary": resolved_current[:600],
-            },
+            "current": current_payload,
             "candidates": payload_candidates,
         }
         candidate_ids = list(cid_map.keys())
