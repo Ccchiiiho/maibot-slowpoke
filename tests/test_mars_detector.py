@@ -221,6 +221,7 @@ def _make_group_msg(
     timestamp: float = 1_700_000_000.0,
     text: str = "",
     image_items: list[dict[str, Any]] | None = None,
+    forward_nodes: list[dict[str, Any]] | None = None,
     emoji_only: bool = False,
 ) -> dict[str, Any]:
     raw: list[dict[str, Any]] = []
@@ -228,6 +229,8 @@ def _make_group_msg(
         raw.append({"type": "text", "data": text})
     for img in image_items or []:
         raw.append({"type": "image", **img})
+    if forward_nodes is not None:
+        raw.append({"type": "forward", "data": forward_nodes})
     if emoji_only:
         raw = [{"type": "emoji", "data": "emoji_placeholder"}]
     return {
@@ -253,6 +256,8 @@ def _make_mock_decision_client(
     intent_router: Any = None,
     matched_event_router: Any = None,
     mars_router: Any = None,
+    shitpost_choice: str | None = None,
+    shitpost_router: Any = None,
 ) -> MarsDecisionClient:
     mars_opts = (
         "same_news_or_meme",
@@ -298,6 +303,26 @@ def _make_mock_decision_client(
                         "probabilities": {me_choice: 0.9},
                     }
             return httpx.Response(200, json={"answers": intent_answers})
+        if "shitpost" in parsed_body["questions"]:
+            if callable(shitpost_router):
+                s_choice, s_prob = shitpost_router(json.loads(parsed_body["input"]))
+            elif shitpost_choice is not None:
+                s_choice, s_prob = shitpost_choice, prob
+            else:
+                s_choice, s_prob = "normal_share", 0.90
+            s_other = "normal_share" if s_choice == "shitpost" else "shitpost"
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "shitpost": {
+                            "type": "choice",
+                            "choice": s_choice,
+                            "probabilities": {s_choice: s_prob, s_other: max(0.0, 1.0 - s_prob)},
+                        }
+                    }
+                },
+            )
         m_choice, m_probs = choice, probs
         if callable(mars_router):
             m_choice, m_prob = mars_router(json.loads(parsed_body["input"]))
@@ -3272,6 +3297,380 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 self.assertEqual(store.load_roasted_events(), [])
             finally:
                 await plugin2.on_unload()
+
+        asyncio.run(_run())
+
+    def test_roaster_time_guard_and_forward_shitpost_immediate_detection(self) -> None:
+        """回归验证：吐槽禁编「半年前」允许「几百年前」；合并转发首转入库不出警、重复搬屎跳过最小间隔与挂起立刻出警、正常转发不误伤。"""
+        from _slowpoke_test_pkg.features import extract_forward_digest
+        from _slowpoke_test_pkg.roaster import MarsFactCard, MarsRoaster, PersonaSnapshot, build_template_fallback
+
+        # 1. Roaster 提示词约束：禁止把真实小时差编成“半年前”，允许明显夸张“几百年前”，且搬屎附带重复搬屎罪名
+        roaster = MarsRoaster()
+        persona = PersonaSnapshot(nickname="洁米氖", personality="嘴毒猫娘", reply_style="简短")
+        normal_msgs = roaster.build_messages(
+            persona,
+            MarsFactCard(
+                current_sender="ChiHo",
+                origin_sender="ChiHo",
+                elapsed_seconds=14 * 3600 + 32 * 60,
+                match_kind="vector_decision",
+                current_summary="欧洛斯公主祭",
+                origin_summary="欧洛斯公告图",
+                same_sender=True,
+            ),
+        )
+        self.assertIn("半年前", normal_msgs[0]["content"])
+        self.assertIn("几百年前", normal_msgs[0]["content"])
+        self.assertIn("14 小时 32 分钟前", normal_msgs[1]["content"])
+
+        shitpost_fact = MarsFactCard(
+            current_sender="乙",
+            origin_sender="甲",
+            elapsed_seconds=30.0,
+            match_kind="forward_shitpost",
+            current_summary="【合并转发(3条)】外群逆天暴论",
+            origin_summary="【合并转发(3条)】外群逆天暴论",
+        )
+        shitpost_msgs = roaster.build_messages(persona, shitpost_fact)
+        self.assertIn("重复搬屎", shitpost_msgs[0]["content"])
+        self.assertIn("重复搬屎", shitpost_msgs[1]["content"])
+        self.assertIn("重复搬屎", build_template_fallback(shitpost_fact))
+
+        # 2. 合并转发指纹提取：不同 message_id/群名片产出一致指纹，纯 [xml] 噪点被过滤
+        shitpost_nodes_a = [
+            {
+                "user_id": "101",
+                "user_nickname": "外群懂哥",
+                "user_cardname": "懂哥A",
+                "message_id": "f_1",
+                "content": [{"type": "text", "data": "我宣布所有画师全都不如AI，动画业界明天就该倒闭"}],
+            },
+            {
+                "user_id": "102",
+                "user_nickname": "对线老哥",
+                "user_cardname": None,
+                "message_id": "f_2",
+                "content": [{"type": "text", "data": "你这逆天暴论发贴吧都要被挂三天，纯属钓鱼引战"}],
+            },
+            {
+                "user_id": "101",
+                "user_nickname": "外群懂哥",
+                "user_cardname": "懂哥A",
+                "message_id": "f_3",
+                "content": [{"type": "text", "data": "急了急了，反正你们全是低能结晶粉"}],
+            },
+        ]
+        shitpost_nodes_same_other_meta = [
+            {
+                "user_id": None,
+                "user_nickname": "外群懂哥",
+                "user_cardname": "换了名片",
+                "message_id": "f_901",
+                "content": [{"type": "text", "data": "我宣布所有画师全都不如AI，动画业界明天就该倒闭"}],
+            },
+            {
+                "user_id": None,
+                "user_nickname": "对线老哥",
+                "user_cardname": None,
+                "message_id": "f_902",
+                "content": [{"type": "text", "data": "你这逆天暴论发贴吧都要被挂三天，纯属钓鱼引战"}],
+            },
+            {
+                "user_id": None,
+                "user_nickname": "外群懂哥",
+                "user_cardname": "换了名片",
+                "message_id": "f_903",
+                "content": [{"type": "text", "data": "急了急了，反正你们全是低能结晶粉"}],
+            },
+        ]
+        d1 = extract_forward_digest(_make_group_msg(forward_nodes=shitpost_nodes_a))
+        d2 = extract_forward_digest(_make_group_msg(forward_nodes=shitpost_nodes_same_other_meta))
+        assert d1 is not None and d2 is not None
+        self.assertEqual(d1.fingerprint, d2.fingerprint)
+        self.assertEqual(len(d1.node_hashes), 3)
+        self.assertIsNone(
+            extract_forward_digest(
+                _make_group_msg(
+                    forward_nodes=[{"user_nickname": "x", "message_id": "1", "content": [{"type": "text", "data": "[xml]"}]}]
+                )
+            )
+        )
+
+        # 3. 端到端管道：首次转发不出警 -> 30秒后高重合度重复搬屎跳过 min_age 与 5s 挂起立刻出警 -> 正常榜单转发不触发搬屎
+        async def _run() -> None:
+            t0 = 1_700_000_000.0
+            ctx = _FakeNativeCtx(
+                self._tmp,
+                embeddings={
+                    "逆天暴论": [1.0, 0.0, 0.0, 0.0],
+                    "作画昨日得分榜": [0.0, 1.0, 0.0, 0.0],
+                    "传出去": [0.0, 0.0, 1.0, 0.0],
+                },
+            )
+            captured: list[dict[str, Any]] = []
+
+            def shitpost_router(payload: dict[str, Any]) -> tuple[str, float]:
+                text = str(payload.get("forward_chat_log") or "")
+                if "逆天暴论" in text or "结晶粉" in text:
+                    return ("shitpost", 0.96)
+                return ("normal_share", 0.95)
+
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.detection.min_age_minutes = 30.0
+            cfg.roast.planner_first = False
+            cfg.roast.followup_hold_seconds = 5.0
+            cfg.roast.group_cooldown_seconds = 10
+            cfg.roast.event_dedup_seconds = 0
+            dc = _make_mock_decision_client(captured=captured, shitpost_router=shitpost_router)
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc, disable_hold=False)
+            try:
+                # 3a. 首次转发搬屎聊天记录：只入库不出警，不触发 shitpost Decision
+                first_res = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="fwd_sp_1",
+                        sender_id="u1",
+                        sender_name="甲",
+                        timestamp=t0,
+                        forward_nodes=shitpost_nodes_a,
+                    )
+                )
+                self.assertIsNone(first_res)
+                self.assertEqual(len(captured), 0)
+                self.assertEqual(len(ctx.sent_hybrids), 0)
+
+                # 3b. 仅 30 秒后，另一人少截 1 条（2/3 重合）再次转发同一段搬屎记录 -> 跳过 30 分钟最小间隔与 5s 挂起，立刻出警！
+                t_start = time.monotonic()
+                second_res = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="fwd_sp_2",
+                        sender_id="u2",
+                        sender_name="乙",
+                        timestamp=t0 + 30.0,
+                        forward_nodes=shitpost_nodes_same_other_meta[:2],
+                    )
+                )
+                elapsed_wall = time.monotonic() - t_start
+                assert second_res is not None
+                self.assertTrue(second_res["triggered"])
+                self.assertEqual(second_res["match_kind"], "forward_shitpost")
+                self.assertLess(elapsed_wall, 1.5, "重复搬屎必须跳过 5 秒挂起窗口立刻出警")
+                self.assertEqual(plugin._stats["forward_shitpost_hits"], 1)
+                self.assertIn("重复搬屎", str(ctx.llm_generate_calls[-1]["prompt"]))
+
+                # 3c. 第三人再转同一段搬屎记录 -> 仍受持久化 event_dedup 保护，不重复刷屏
+                plugin._group_last_roast.clear()
+                third_res = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="fwd_sp_3",
+                        sender_id="u3",
+                        sender_name="丙",
+                        timestamp=t0 + 90.0,
+                        forward_nodes=shitpost_nodes_same_other_meta,
+                    )
+                )
+                assert third_res is not None
+                self.assertFalse(third_res["triggered"])
+                self.assertEqual(third_res["reason"], "event_dedup")
+
+                # 3d. 正常资料/榜单合并转发：30 秒内重发被 Decision 判为 normal_share -> 不触发立刻出警；2 小时后重发走常规流程（可被追问撤警）
+                normal_nodes = [
+                    {
+                        "user_id": "201",
+                        "user_nickname": "作画搬运",
+                        "message_id": "n_1",
+                        "content": [{"type": "text", "data": "【作画昨日得分榜】第1名 作品：某动画 原画：张三 编号：#325344"}],
+                    },
+                    {
+                        "user_id": "201",
+                        "user_nickname": "作画搬运",
+                        "message_id": "n_2",
+                        "content": [{"type": "text", "data": "【作画昨日得分榜】第2名 作品：某动画2 原画：李四 编号：#325345"}],
+                    },
+                ]
+                plugin._group_last_roast.clear()
+                self.assertIsNone(
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_norm_1",
+                            sender_id="u1",
+                            timestamp=t0 + 200.0,
+                            forward_nodes=normal_nodes,
+                        )
+                    )
+                )
+                # 30 秒后重发正常榜单：非搬屎且未满 30 分钟 -> 不出警
+                self.assertIsNone(
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_norm_2",
+                            sender_id="u2",
+                            timestamp=t0 + 230.0,
+                            forward_nodes=normal_nodes,
+                        )
+                    )
+                )
+                # 2 小时后重发正常榜单，且 0.05s 后追问“第1名原画是谁” -> 走常规挂起窗口并撤警
+                cfg.roast.followup_hold_seconds = 0.25
+                t_norm = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_norm_3",
+                            sender_id="u4",
+                            timestamp=t0 + 7500.0,
+                            forward_nodes=normal_nodes,
+                        )
+                    )
+                )
+                await asyncio.sleep(0.04)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="fwd_norm_3_q",
+                        sender_id="u4",
+                        timestamp=t0 + 7505.0,
+                        text="第1名原画是谁",
+                    )
+                )
+                norm_res = await asyncio.wait_for(t_norm, 1.5)
+                assert norm_res is not None
+                self.assertFalse(norm_res["triggered"])
+                self.assertEqual(norm_res["reason"], "non_share_intent")
+
+                # 3e. 复现真实套娃折叠场景：首条 27 条嵌套合并转发含内嵌图 VLM 描述 + 末尾外层长句；
+                #     19 分钟后次条内层被客户端折成 [xml] 只剩末尾长句 -> 仍精准命中 forward_overlap 并带历史摘要进搬屎判定立刻出警
+                nested_inner = [
+                    {
+                        "user_nickname": "QQ用户",
+                        "message_id": "in_0",
+                        "content": [{"type": "image", "hash": "f" * 64, "data": "【截图】2018年旧榜单排名截图"}],
+                    },
+                    *[
+                        {
+                            "user_nickname": "QQ用户",
+                            "message_id": f"in_{i}",
+                            "content": [{"type": "text", "data": f"外群起哄水话第{i}条凑数内容"}],
+                        }
+                        for i in range(1, 26)
+                    ],
+                    {
+                        "user_nickname": "QQ用户",
+                        "message_id": "in_26",
+                        "content": [{"type": "text", "data": "其他群的小伙伴你们好"}],
+                    },
+                ]
+                nested_outer = [
+                    {
+                        "user_nickname": "QQ用户",
+                        "message_id": "out_wrap",
+                        "content": [{"type": "forward", "data": nested_inner}],
+                    },
+                    {
+                        "user_nickname": "QQ用户",
+                        "message_id": "out_1",
+                        "content": [{"type": "text", "data": "传出去 pcr实装了羊之后日区排名跃升68名力压fgo登顶"}],
+                    },
+                ]
+                collapsed_xml_outer = [
+                    {
+                        "user_nickname": "Aesc。",
+                        "message_id": "c_0",
+                        "content": [{"type": "text", "data": "[xml]"}],
+                    },
+                    {
+                        "user_nickname": "Aesc。",
+                        "message_id": "c_1",
+                        "content": [{"type": "text", "data": "传出去 pcr实装了羊之后日区排名跃升68名力压fgo登顶"}],
+                    },
+                ]
+                d_nested = extract_forward_digest(_make_group_msg(forward_nodes=nested_outer))
+                assert d_nested is not None
+                self.assertIn("2018年旧榜单排名截图", d_nested.analysis_text)
+                self.assertIn("其他群的小伙伴你们好", d_nested.analysis_text)
+                self.assertIn("传出去 pcr实装了羊", d_nested.analysis_text)
+
+                plugin._group_last_roast.clear()
+                captured.clear()
+                cfg.roast.followup_hold_seconds = 5.0
+                self.assertIsNone(
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_nested_1",
+                            sender_id="u1",
+                            timestamp=t0 + 10000.0,
+                            forward_nodes=nested_outer,
+                        )
+                    )
+                )
+                # 让 mock shitpost_router 对“传出去”判为搬屎
+                orig_router = dc
+                dc2 = _make_mock_decision_client(
+                    captured=captured,
+                    shitpost_router=lambda p: ("shitpost", 0.94)
+                    if "传出去" in str(p.get("forward_chat_log") or "")
+                    else ("normal_share", 0.95),
+                )
+                plugin._decision_client = dc2
+                try:
+                    t_s2 = time.monotonic()
+                    res_collapsed = await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_nested_2",
+                            sender_id="u2",
+                            timestamp=t0 + 10060.0,
+                            forward_nodes=collapsed_xml_outer,
+                        )
+                    )
+                    self.assertLess(time.monotonic() - t_s2, 1.5)
+                    assert res_collapsed is not None
+                    self.assertTrue(res_collapsed["triggered"])
+                    self.assertEqual(res_collapsed["match_kind"], "forward_shitpost")
+                    self.assertIn("2018年旧榜单排名截图", str(captured[-1]["body"]["input"]))
+
+                    # 3f. 纯图合并转发（入站 image.data 为空，仅 hash）：命中重复后零 VLM 开销补查宿主 Images 表已有描述
+                    img_sp_hash = "e" * 64
+                    ctx.image_rows[img_sp_hash] = {
+                        "image_hash": img_sp_hash,
+                        "vlm_processed": True,
+                        "is_banned": False,
+                        "description": "【截图】传出去，外群拿旧图造假引战聊天截图",
+                    }
+                    pure_img_fwd = [
+                        {
+                            "user_nickname": "外群图搬运",
+                            "message_id": "pimg_1",
+                            "content": [{"type": "image", "hash": img_sp_hash, "data": ""}],
+                        }
+                    ]
+                    plugin._group_last_roast.clear()
+                    captured.clear()
+                    self.assertIsNone(
+                        await plugin.process_group_message(
+                            _make_group_msg(
+                                message_id="fwd_pimg_1",
+                                sender_id="u1",
+                                timestamp=t0 + 20000.0,
+                                forward_nodes=pure_img_fwd,
+                            )
+                        )
+                    )
+                    res_pimg = await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_pimg_2",
+                            sender_id="u2",
+                            timestamp=t0 + 20020.0,
+                            forward_nodes=pure_img_fwd,
+                        )
+                    )
+                    assert res_pimg is not None
+                    self.assertTrue(res_pimg["triggered"])
+                    self.assertEqual(res_pimg["match_kind"], "forward_shitpost")
+                    self.assertIn("外群拿旧图造假引战聊天截图", str(captured[-1]["body"]["input"]))
+                finally:
+                    plugin._decision_client = orig_router
+                    await dc2.close()
+            finally:
+                await plugin.on_unload()
 
         asyncio.run(_run())
 

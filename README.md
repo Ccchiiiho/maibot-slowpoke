@@ -37,6 +37,7 @@
 | A 发某角色情报 → 2 小时后 B 聊同一部作品的其他剧情 | ❌ 不提醒 | Decision 判为同主题日常讨论（`same_topic_discussion`） |
 | A 发旧闻/老梗 → 2 天后 B 主动引用玩旧梗、翻旧账 | ❌ 不提醒 | Decision 判为主动回顾玩梗（`callback_or_quote`） |
 | A 发旧情报截图 → 2 小时后 B 发同情报图并在 1 分钟内追问「人设是谁」或感慨讨论 | ❌ 不提醒 | 裸图/带图命中先挂起收集同发送者追话，经细节提问快路径或 Decision 判定非搬运意图后撤警 |
+| A 转发一段外群逆天/抽象乐子聊天记录 → 不久后 B 再次转发同一段（含少截几句或套娃折成 `[xml]`） | ✅ 立刻出警 | 首次转发仅入库不出警；重复命中且 Decision 确认为搬屎时跳过最小间隔与挂起，带「重复搬屎」罪名立刻提醒（正常榜单/攻略/技术讨论不触发搬屎） |
 | A 发【插图】/【壁纸】/【COS】→ 2 小时后 B 发另一张相似画风图 | ❌ 不提醒 | 命中 `skip_vector_image_categories`，不进文本向量仅保留哈希查重 |
 | A 群发过新闻 → 2 小时后 B 群有人发同一条 | ❌ 不提醒 | 严格按 `session_id` 跨群隔离，互不串群 |
 | 刚触发过火星吐槽 → 1 分钟后同群又有人火星，或 2 小时后再撞同一条已出警情报 | ❌ 不提醒 | 处于单群冷却（`< 180 秒`）或已触发持久化同事件去重（`event_dedup_seconds=0` 时每条情报只出警一次） |
@@ -98,6 +99,7 @@ allow_users = ["qq:你的QQ号"]
 
 - `scope.mode`：默认 `whitelist`（手动 `/火星救援 开启` 按群启用），也可切为 `all`（用 `/火星救援 关闭` 或 `blacklist_groups` 屏蔽）。
 - `detection.min_age_minutes` / `max_age_days` / `ignore_same_sender_hours`：火星回溯时间窗与同人重发豁免窗口。
+- `detection.enable_forward_match` / `enable_forward_shitpost_check`：默认均开启；递归提取合并转发聊天记录指纹入库查重，重复转发命中时调用 Decision 判定是否属于搬屎（确认为重复搬屎时跳过最小间隔与挂起立刻出警）。
 - `detection.phash_min_age_minutes`：严格 dHash 匹配默认需间隔至少 60 分钟，同时满足通用最小间隔。设为 0 时只用通用间隔。窗口内仍可通过向量召回并交给 Decision；边缘 dHash 复核、SHA-256 和 URL 匹配沿用通用间隔。
 - 多图消息只有在每张图都能按 dHash 一一匹配到同一条历史消息时，才会进入 dHash 查重结果。顺序不限，缺少任一张图的 dHash 时跳过该路径。SHA-256、URL 和向量仍独立匹配。
 - `detection.vector_threshold` / `cross_lang_vector_threshold` / `extra_announcement_keywords`：同语种向量召回阈值（默认 `0.66`）、跨语种低门槛召回阈值（默认 `0.52`）及可选自定义公告关键词（命中中/日/英公告词时自动放行海报图与短公告入向量）。
@@ -133,7 +135,7 @@ allow_users = ["qq:你的QQ号"]
 - **裸图/链接挂起与意图复核**：裸图、裸链或仅配语气词的媒体消息初步命中火星后，先挂起等待最多 `followup_hold_seconds`（默认 60 秒，不占用群锁与主工作槽）；若同一发送者在窗口内补发细节提问或感慨点评，结合同条附言与追话走快速提问过滤或 Decision 复核撤警，避免借旧图发问时误出警。
 - **VLM 耗时、并发预算与懒补录**：L0（URL / SHA-256 / dHash）0ms 即时执行；新图无缓存时宿主后台 VLM 通常耗时数秒，插件在独立等待池（并发上限 16，与 4 槽主工作池隔离，后台任务上限 128）内最多实时等待 `image_wait_seconds`（默认 15 秒）。超窗后不死等，由后续消息或 `maisaka.planner.before_request` 在宿主视觉刷新后自动执行零轮询懒补录（仅回看近 2 小时、单批最多 6 条、同群 15 秒节流）。**懒补录仅补齐历史索引与向量以供后续检测，不会事后倒追补发旧吐槽。**
 - **图片合规、拒答与大文件约束**：`Images.is_banned=True` 的封禁图片直接跳过；VLM 拒答图片（如安全拒答话术）仍保留 L0 SHA-256 / dHash 精确查重，但跳过 L1 语义向量与文本摘要；单图超过 16 MiB 或 2500 万像素不计算 dHash；`image.get_by_hash` 受宿主 RPC 单帧预算限制，读取失败时仅在同机且通过 `data/images` 路径穿越校验的前提下回退本地读盘（独立容器/跨机部署若 `image.get_by_hash` 超帧则该大图跳过 dHash）。
-- **URL 与消息结构覆盖边界**：L0 URL 归一化支持 B 站 BV/av、X/Twitter/fxtwitter/vxtwitter/fixupx、知乎问答，自动去除常见追踪参数并保留 `page`/`post_id`/`pid` 等业务参数，同时提取图转文内的 URL 与 BV 号。**当前不展开 `b23.tv` 等短链跳转，也不解析合并转发消息与 QQ JSON 分享卡片内部链接。**
+- **URL 与消息结构覆盖边界**：L0 URL 归一化支持 B 站 BV/av、X/Twitter/fxtwitter/vxtwitter/fixupx、知乎问答，自动去除常见追踪参数并保留 `page`/`post_id`/`pid` 等业务参数，同时提取图转文及合并转发聊天记录内的 URL、BV 号与内容指纹。**当前不展开 `b23.tv` 等短链跳转，也不解析 QQ JSON 分享卡片内部链接。**
 - **Decision 精判 Fail-Closed 容错**：未配置可用 API Key、单次请求超时（默认 3500ms；若使用海外或 Serverless 反代建议调至 5000~8000ms）、响应结构异常或触发熔断（HTTP 401/403/429 或连续 3 次失败后暂停请求 60 秒）时，L1 向量与边缘 dHash 候选一律静默放弃，不降级直发以防误报；L0 确定性命中默认直接确认（开启 `verify_deterministic_hits=true` 时同样遵循 fail-closed）。
 - **吐槽模型与主 Planner 协同**：旁路默认使用 `fast_model`。主模型收到事实并成功发送后取消旁路。旁路成功后向关联消息追加一次性防重提示。
 - **数据存储与清理策略**：索引与群开关持久化在插件数据目录 `<data_dir>/slowpoke.sqlite3`（SQLite WAL 模式，随 `data_dir` 迁移）；每群每写入 20 条自动按 `max_age_days` 与 `max_records_per_session`（默认 3000）清理旧记录，长期无新消息的静默群不会主动触发后台清理。

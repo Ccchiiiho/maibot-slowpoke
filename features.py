@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from array import array
+from dataclasses import dataclass
+import hashlib
 import math
 import re
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Optional, Sequence
+import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]）)】]+", re.I)
@@ -151,6 +154,215 @@ def has_image_segments(message: dict[str, Any]) -> bool:
     return False
 
 
+def has_forward_segments(message: dict[str, Any]) -> bool:
+    raw = message.get("raw_message")
+    if not isinstance(raw, list):
+        return False
+    for item in raw:
+        if isinstance(item, dict) and str(item.get("type") or "").lower() == "forward":
+            return True
+    return False
+
+
+_FORWARD_NOISE_RE = re.compile(r"[\W_]+")
+_FORWARD_XML_ONLY_RE = re.compile(r"^\[(?:xml|json|卡片|小程序|表情|动画表情|语音|视频|文件)\]$", re.I)
+
+
+@dataclass(frozen=True)
+class ForwardDigest:
+    """合并转发聊天记录的规范化指纹、节点哈希集合与可读摘要。"""
+
+    fingerprint: str
+    node_hashes: tuple[str, ...]
+    summary_text: str
+    analysis_text: str
+    urls: tuple[str, ...]
+    image_hashes: tuple[str, ...]
+    node_count: int
+
+
+def _normalize_forward_text(text: str) -> str:
+    cleaned = _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFKC", str(text or "")).strip())
+    return cleaned
+
+
+def _collect_forward_nodes(
+    segments: Any,
+    out_nodes: list[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
+    *,
+    depth: int = 0,
+    max_depth: int = 4,
+    max_nodes: int = 80,
+) -> None:
+    if depth > max_depth or not isinstance(segments, list) or len(out_nodes) >= max_nodes:
+        return
+    for seg in segments:
+        if len(out_nodes) >= max_nodes or not isinstance(seg, dict):
+            continue
+        if str(seg.get("type") or "").lower() != "forward":
+            continue
+        nodes = seg.get("data")
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if len(out_nodes) >= max_nodes or not isinstance(node, dict):
+                continue
+            content = node.get("content")
+            if not isinstance(content, list):
+                continue
+            sender = str(
+                node.get("user_cardname") or node.get("user_nickname") or node.get("user_id") or ""
+            ).strip()
+            text_parts: list[str] = []
+            img_hashes: list[str] = []
+            img_descs: list[str] = []
+            nested_forwards: list[dict[str, Any]] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("type") or "").lower()
+                if kind == "text":
+                    txt = str(item.get("data") or "").strip()
+                    if txt:
+                        text_parts.append(txt)
+                elif kind == "image":
+                    h = str(item.get("hash") or item.get("image_hash") or "").strip().lower()
+                    data = item.get("data")
+                    if not h and isinstance(data, dict):
+                        h = str(data.get("hash") or data.get("image_hash") or "").strip().lower()
+                    if h:
+                        img_hashes.append(h)
+                    if isinstance(data, str):
+                        clean_desc = _normalize_forward_text(data)
+                        if clean_desc and not _PLACEHOLDER_ONLY_RE.fullmatch(clean_desc):
+                            img_descs.append(clean_desc[:240])
+                elif kind == "at":
+                    data = item.get("data")
+                    if isinstance(data, dict):
+                        target = str(
+                            data.get("target_user_cardname")
+                            or data.get("target_user_nickname")
+                            or data.get("target_user_id")
+                            or ""
+                        ).strip()
+                        if target:
+                            text_parts.append(f"@{target}")
+                elif kind == "forward":
+                    nested_forwards.append(item)
+
+            joined_text = _normalize_forward_text(" ".join(text_parts))
+            dedup_imgs = tuple(dict.fromkeys(img_hashes))
+            dedup_descs = tuple(dict.fromkeys(img_descs))
+            dedup_urls = tuple(extract_normalized_urls(joined_text))
+            if joined_text or dedup_imgs or dedup_descs:
+                out_nodes.append((sender, joined_text, dedup_imgs, dedup_descs, dedup_urls))
+            if nested_forwards:
+                _collect_forward_nodes(
+                    nested_forwards,
+                    out_nodes,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                )
+
+
+def extract_forward_digest(message: dict[str, Any]) -> Optional[ForwardDigest]:
+    """从消息的 forward 组件递归提取稳定内容指纹与摘要；无有效节点时返回 None。"""
+    raw = message.get("raw_message")
+    if not isinstance(raw, list) or not raw:
+        return None
+    collected: list[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = []
+    _collect_forward_nodes(raw, collected)
+    if not collected:
+        return None
+
+    canonical_bundle_parts: list[str] = []
+    meaningful_node_hashes: list[str] = []
+    seen_node_hashes: set[str] = set()
+    all_urls: list[str] = []
+    seen_urls: set[str] = set()
+    all_imgs: list[str] = []
+    seen_imgs: set[str] = set()
+    display_lines: list[str] = []
+
+    for sender, text, imgs, img_descs, urls in collected:
+        for u in urls:
+            if u not in seen_urls:
+                seen_urls.add(u)
+                all_urls.append(u)
+        for h in imgs:
+            if h not in seen_imgs:
+                seen_imgs.add(h)
+                all_imgs.append(h)
+
+        is_xml_placeholder = bool(text and _FORWARD_XML_ONLY_RE.fullmatch(text))
+        compact_text = "" if is_xml_placeholder else _FORWARD_NOISE_RE.sub("", text.casefold())
+        sig_parts: list[str] = []
+        if compact_text:
+            sig_parts.append(f"t:{compact_text}")
+        if imgs:
+            sig_parts.append("i:" + ",".join(sorted(imgs)))
+        if sig_parts:
+            node_sig = "|".join(sig_parts)
+            canonical_bundle_parts.append(node_sig)
+            if len(compact_text) >= 6 or imgs or urls:
+                nh = hashlib.sha256(node_sig.encode("utf-8")).hexdigest()[:16]
+                # ≥14 字长句加 l: 前缀，支持嵌套转发被客户端折成 [xml] 后仅靠外层长句仍可精准命中
+                token = f"l:{nh}" if len(compact_text) >= 14 else nh
+                if token not in seen_node_hashes:
+                    seen_node_hashes.add(token)
+                    meaningful_node_hashes.append(token)
+
+        line_body = text
+        if img_descs:
+            img_tag = " ".join(f"[图片：{d[:200]}]" for d in img_descs[:2])
+            line_body = f"{line_body} {img_tag}".strip() if line_body else img_tag
+        elif imgs:
+            img_tag = f"[图片×{len(imgs)}]" if len(imgs) > 1 else "[图片]"
+            line_body = f"{line_body} {img_tag}".strip() if line_body else img_tag
+        if line_body and not is_xml_placeholder:
+            prefix = f"{sender}：" if sender else ""
+            display_lines.append(f"{prefix}{line_body[:240]}")
+
+    if not canonical_bundle_parts:
+        return None
+    # 至少有 1 个有实质文本/图片/链接的有效节点，避免纯 "[xml]" 噪点入库
+    if not meaningful_node_hashes and sum(len(p) for p in canonical_bundle_parts) < 8:
+        return None
+
+    if len(meaningful_node_hashes) > 40:
+        kept_nodes = tuple(dict.fromkeys([*meaningful_node_hashes[:24], *meaningful_node_hashes[-16:]]))
+    else:
+        kept_nodes = tuple(meaningful_node_hashes)
+
+    bundle_fp = hashlib.sha256("\n".join(canonical_bundle_parts).encode("utf-8")).hexdigest()
+    header = f"【合并转发({len(collected)}条)】"
+    if len(display_lines) > 24:
+        omitted = len(display_lines) - 24
+        selected_lines = [*display_lines[:16], f"...（中间省略 {omitted} 条）...", *display_lines[-8:]]
+    else:
+        selected_lines = display_lines
+    body_joined = " / ".join(selected_lines) if selected_lines else f"含 {len(all_imgs)} 张图片"
+    if len(body_joined) > 560:
+        summary_text = (header + body_joined[:340] + " ... " + body_joined[-210:])[:600]
+    else:
+        summary_text = (header + body_joined)[:600]
+    analysis_lines = "\n".join(selected_lines) if selected_lines else body_joined
+    if len(analysis_lines) > 1340:
+        analysis_text = (f"{header}\n{analysis_lines[:820]}\n...\n{analysis_lines[-490:]}")[:1400]
+    else:
+        analysis_text = (f"{header}\n{analysis_lines}")[:1400]
+    return ForwardDigest(
+        fingerprint=bundle_fp,
+        node_hashes=kept_nodes,
+        summary_text=summary_text,
+        analysis_text=analysis_text,
+        urls=tuple(all_urls),
+        image_hashes=tuple(all_imgs),
+        node_count=len(collected),
+    )
+
+
 def is_emoji_only_message(message: dict[str, Any]) -> bool:
     raw = message.get("raw_message")
     if not isinstance(raw, list) or not raw:
@@ -164,7 +376,7 @@ def is_emoji_only_message(message: dict[str, Any]) -> bool:
             has_emoji = True
         elif kind == "text" and str(item.get("data") or "").strip():
             return False
-        elif kind == "image":
+        elif kind in {"image", "forward"}:
             return False
     return has_emoji
 

@@ -62,6 +62,8 @@ class MarsEntry:
     image_phashes: tuple[str, ...]
     image_categories: tuple[str, ...]
     embedding_dim: int = 0
+    forward_fp: str = ""
+    forward_nodes: tuple[str, ...] = ()
 
 
 def _decode_str_tuple(raw: str | None) -> tuple[str, ...]:
@@ -90,6 +92,8 @@ def _row_to_entry(row: sqlite3.Row) -> MarsEntry:
         image_phashes=_decode_str_tuple(row["image_phashes_json"]),
         image_categories=_decode_str_tuple(row["image_categories_json"]),
         embedding_dim=int(row["embedding_dim"] or 0),
+        forward_fp=str(row["forward_fp"] or "") if "forward_fp" in row.keys() else "",
+        forward_nodes=_decode_str_tuple(row["forward_nodes_json"]) if "forward_nodes_json" in row.keys() else (),
     )
 
 
@@ -140,6 +144,8 @@ class MarsStore:
                 embedding BLOB,
                 embedding_dim INTEGER NOT NULL DEFAULT 0,
                 protection_only INTEGER NOT NULL DEFAULT 0,
+                forward_fp TEXT NOT NULL DEFAULT '',
+                forward_nodes_json TEXT NOT NULL DEFAULT '[]',
                 UNIQUE(session_id, message_id)
             );
             CREATE INDEX IF NOT EXISTS idx_mars_entries_session_ts
@@ -188,6 +194,13 @@ class MarsStore:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(mars_entries)").fetchall()}
         if "protection_only" not in cols:
             conn.execute("ALTER TABLE mars_entries ADD COLUMN protection_only INTEGER NOT NULL DEFAULT 0")
+        if "forward_fp" not in cols:
+            conn.execute("ALTER TABLE mars_entries ADD COLUMN forward_fp TEXT NOT NULL DEFAULT ''")
+        if "forward_nodes_json" not in cols:
+            conn.execute("ALTER TABLE mars_entries ADD COLUMN forward_nodes_json TEXT NOT NULL DEFAULT '[]'")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mars_entries_forward_fp ON mars_entries (session_id, forward_fp, timestamp)"
+        )
         conn.commit()
         self._conn = conn
         return conn
@@ -217,11 +230,15 @@ class MarsStore:
         image_categories: Sequence[str] = (),
         embedding_blob: bytes | None = None,
         embedding_dim: int = 0,
+        forward_fp: str = "",
+        forward_nodes: Sequence[str] = (),
     ) -> int:
         clean_urls = list(dict.fromkeys(str(u) for u in urls if u))
         clean_hashes = list(dict.fromkeys(str(h).lower() for h in image_hashes if h))
         clean_phashes = list(dict.fromkeys(str(p).lower() for p in image_phashes if p))
         clean_cats = [str(c) for c in image_categories if c]
+        clean_forward_fp = str(forward_fp or "").strip().lower()
+        clean_forward_nodes = list(dict.fromkeys(str(n).strip().lower() for n in forward_nodes if str(n).strip()))
 
         with self._lock:
             conn = self._ensure_conn()
@@ -231,8 +248,9 @@ class MarsStore:
                     INSERT INTO mars_entries (
                         session_id, message_id, sender_id, sender_name, timestamp,
                         summary_text, urls_json, image_hashes_json, image_phashes_json,
-                        image_categories_json, embedding, embedding_dim
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        image_categories_json, embedding, embedding_dim,
+                        forward_fp, forward_nodes_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, message_id) DO UPDATE SET
                         sender_id = excluded.sender_id,
                         sender_name = excluded.sender_name,
@@ -243,7 +261,9 @@ class MarsStore:
                         image_phashes_json = excluded.image_phashes_json,
                         image_categories_json = excluded.image_categories_json,
                         embedding = COALESCE(excluded.embedding, mars_entries.embedding),
-                        embedding_dim = CASE WHEN excluded.embedding IS NOT NULL THEN excluded.embedding_dim ELSE mars_entries.embedding_dim END
+                        embedding_dim = CASE WHEN excluded.embedding IS NOT NULL THEN excluded.embedding_dim ELSE mars_entries.embedding_dim END,
+                        forward_fp = CASE WHEN excluded.forward_fp != '' THEN excluded.forward_fp ELSE mars_entries.forward_fp END,
+                        forward_nodes_json = CASE WHEN excluded.forward_nodes_json != '[]' THEN excluded.forward_nodes_json ELSE mars_entries.forward_nodes_json END
                     """,
                     (
                         session_id,
@@ -258,6 +278,8 @@ class MarsStore:
                         json.dumps(clean_cats, ensure_ascii=False),
                         embedding_blob,
                         int(embedding_dim) if embedding_blob else 0,
+                        clean_forward_fp,
+                        json.dumps(clean_forward_nodes, ensure_ascii=False),
                     ),
                 )
                 row = conn.execute(
@@ -458,6 +480,119 @@ class MarsStore:
         if full_row is None:
             return None
         return _row_to_entry(full_row), best_dist
+
+    def find_by_forward(
+        self,
+        session_id: str,
+        forward_fp: str,
+        node_hashes: Sequence[str] = (),
+        *,
+        min_ts: float,
+        max_ts: float,
+        exclude_message_id: str = "",
+        same_sender_id: str = "",
+        same_sender_cutoff_ts: float = 0.0,
+    ) -> Optional[tuple[MarsEntry, str, float]]:
+        """查找同群历史上转发过的同一条/高度重合的合并聊天记录（先查精确指纹，再查节点集合重合度）。"""
+        clean_fp = str(forward_fp or "").strip().lower()
+        cur_nodes = {str(n).strip().lower() for n in node_hashes if str(n).strip()}
+        if not session_id or (not clean_fp and not cur_nodes) or max_ts < min_ts:
+            return None
+
+        sender_clause = ""
+        sender_params: tuple[Any, ...] = ()
+        if same_sender_id and same_sender_cutoff_ts > 0:
+            sender_clause = "AND NOT (sender_id = ? AND timestamp > ?)"
+            sender_params = (same_sender_id, float(same_sender_cutoff_ts))
+
+        if clean_fp:
+            with self._lock:
+                conn = self._ensure_conn()
+                row = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM mars_entries
+                    WHERE session_id = ?
+                      AND protection_only = 0
+                      AND forward_fp = ?
+                      AND timestamp >= ?
+                      AND timestamp <= ?
+                      AND message_id != ?
+                      {sender_clause}
+                    ORDER BY timestamp ASC
+                    LIMIT 1
+                    """,
+                    (
+                        session_id,
+                        clean_fp,
+                        float(min_ts),
+                        float(max_ts),
+                        exclude_message_id,
+                        *sender_params,
+                    ),
+                ).fetchone()
+            if row is not None:
+                return _row_to_entry(row), "forward_exact", 1.0
+
+        if not cur_nodes:
+            return None
+
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                """
+                SELECT id, sender_id, timestamp, forward_nodes_json
+                FROM mars_entries
+                WHERE session_id = ?
+                  AND protection_only = 0
+                  AND forward_nodes_json != '[]'
+                  AND timestamp >= ?
+                  AND timestamp <= ?
+                  AND message_id != ?
+                ORDER BY timestamp ASC
+                """,
+                (session_id, float(min_ts), float(max_ts), exclude_message_id),
+            ).fetchall()
+
+        best_id: Optional[int] = None
+        best_ratio = 0.0
+        for row in rows:
+            if not _passes_sender_filter(
+                str(row["sender_id"] or ""),
+                float(row["timestamp"] or 0.0),
+                same_sender_id=same_sender_id,
+                same_sender_cutoff_ts=same_sender_cutoff_ts,
+            ):
+                continue
+            stored_nodes = set(_decode_str_tuple(row["forward_nodes_json"]))
+            if not stored_nodes:
+                continue
+            shared_nodes = cur_nodes & stored_nodes
+            shared = len(shared_nodes)
+            if shared <= 0:
+                continue
+            denom = min(len(cur_nodes), len(stored_nodes))
+            ratio = shared / float(denom)
+            has_long_shared = any(n.startswith("l:") for n in shared_nodes)
+            is_match = (
+                (shared >= 2 and ratio >= 0.60)
+                or (shared == 1 and len(cur_nodes) == 1 and len(stored_nodes) == 1)
+                or (has_long_shared and (ratio >= 0.50 or len(cur_nodes) <= 2))
+            )
+            if is_match and ratio > best_ratio:
+                best_ratio = ratio
+                best_id = int(row["id"])
+                if best_ratio >= 1.0:
+                    break
+
+        if best_id is None:
+            return None
+        with self._lock:
+            conn = self._ensure_conn()
+            full_row = conn.execute("SELECT * FROM mars_entries WHERE id = ?", (best_id,)).fetchone()
+        if full_row is None:
+            return None
+        return _row_to_entry(full_row), "forward_overlap", best_ratio
 
     def recent_summaries(self, sid: str, start: float, end: float, mid: str) -> list[str]:
         """补足活跃群中已超出宿主最近消息条数的资讯，只取已有摘要。"""

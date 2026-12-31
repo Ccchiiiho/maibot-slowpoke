@@ -96,6 +96,11 @@ class DetectionSection(PluginConfigBase):
     enable_url_match: bool = Field(default=True, description="是否启用规范化 URL / BV 号 / 推文 ID 查重")
     enable_exact_hash_match: bool = Field(default=True, description="是否启用同群图片 SHA-256 精确查重")
     enable_phash_match: bool = Field(default=True, description="是否启用同群图片 64 位感知哈希（dHash）查重")
+    enable_forward_match: bool = Field(default=True, description="是否启用合并转发聊天记录指纹查重与入库")
+    enable_forward_shitpost_check: bool = Field(
+        default=True,
+        description="命中重复转发聊天记录时，是否调用 Decision 检测是否在搬屎（确认为重复搬屎时跳过最小间隔与挂起，立刻出警）",
+    )
     phash_strict_distance: int = Field(
         default=4,
         ge=0,
