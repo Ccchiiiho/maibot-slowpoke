@@ -43,6 +43,7 @@ from . import native_memory
 from .config import MarsDetectorConfig, localize_config_schema
 from .decision_client import (
     MarsDecisionClient,
+    ShitpostJudgment,
     classify_forward_shitpost,
     classify_public_intent,
     redact,
@@ -313,6 +314,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
         self._verdict_cache = native_memory.EventVerdictCache()
         self._web_pause_until = 0.0
         self._worker_sem = asyncio.Semaphore(4)
+        self._decision_sem = asyncio.Semaphore(4)
         self._image_wait_sem = asyncio.Semaphore(16)
         self._processed_messages: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._group_last_roast: dict[str, float] = {}
@@ -547,11 +549,6 @@ class MarsDetectorPlugin(MaiBotPlugin):
             return {}
         if not self._is_group_enabled(group_id):
             return {}
-        if len(self._bg_tasks) >= _MAX_BG_TASKS:
-            self._log_warning("火星检测后台队列已满（%d），跳过当前消息", len(self._bg_tasks))
-            return {}
-        if not self._mark_processed(session_id, message_id):
-            return {}
 
         recv_mono = time.monotonic()
         commentary = _extract_commentary_text(plain_text)
@@ -564,6 +561,12 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 commentary,
                 now_mono=recv_mono,
             )
+
+        if len(self._bg_tasks) >= _MAX_BG_TASKS:
+            self._log_warning("火星检测后台队列已满（%d），跳过当前消息", len(self._bg_tasks))
+            return {}
+        if not self._mark_processed(session_id, message_id):
+            return {}
 
         copied = copy.deepcopy(message)
         copied["_mars_recv_mono"] = recv_mono
@@ -863,11 +866,13 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 and len(matched_entry.summary_text) > len(shitpost_input)
             ):
                 shitpost_input = f"{shitpost_input}\n[历史对应完整转发摘要]\n{matched_entry.summary_text}"[:1400]
-            sp = await classify_forward_shitpost(
-                self._decision_client,
-                shitpost_input,
-                logger=self._logger(),
-            )
+            self._stats["l2_decision_calls"] += 1
+            async with self._decision_sem:
+                sp = await classify_forward_shitpost(
+                    self._decision_client,
+                    shitpost_input,
+                    logger=self._logger(),
+                )
             if sp is not None and sp.is_shitpost(float(self.cfg.decision.min_confidence)):
                 shitpost_result_is_sp = True
                 shitpost_prob = sp.shitpost_probability
@@ -1337,43 +1342,248 @@ class MarsDetectorPlugin(MaiBotPlugin):
             if index_only:
                 return None
 
-            # 5. L2 Decision 精判确认
-            confirmed: Optional[_Candidate] = None
-            decision_prob = 1.0
-            decision_label = "deterministic"
-            is_media_or_link = has_images or bool(urls) or (forward_digest is not None)
-            existing_followups = (
-                [
-                    rec.text
-                    for rec in self._collect_sender_followups(
-                        session_id,
-                        sender_id,
-                        anchor_mid=message_id,
-                        anchor_ts=msg_ts,
-                        anchor_mono=proc_start_mono,
-                        max_window_seconds=float(self.cfg.roast.followup_hold_seconds),
-                    )
-                ]
-                if is_media_or_link and not immediate_shitpost and sender_id
-                else []
-            )
-            already_verified_followups: tuple[str, ...] = ()
+        if deterministic_hit is None and not review_candidates:
+            return None
 
-            if is_media_or_link and not immediate_shitpost and (deterministic_hit is not None or review_candidates):
-                initial_texts = ([sender_commentary] if sender_commentary else []) + existing_followups
-                if initial_texts and _is_context_question_commentary("\n".join(initial_texts)):
+        # 5. L2 挂起与精判调度：
+        # - 普通带图/链接及 L0 命中：先挂起收齐追话，再统一只做一次 Decision 精判，避免挂起前后重复调用；
+        # - 合并转发命中向量：先精判一次确认是否命中旧事实并判定是否搬屎，确认搬屎立刻跳过挂起出警。
+        confirmed: Optional[_Candidate] = None
+        decision_prob = 1.0
+        decision_label = "deterministic"
+        is_media_or_link = has_images or bool(urls) or (forward_digest is not None)
+        is_forward_vector_probe = (
+            forward_digest is not None
+            and deterministic_hit is None
+            and bool(review_candidates)
+        )
+        hit_kind_hint = (
+            deterministic_hit.match_kind
+            if deterministic_hit is not None
+            else review_candidates[0].match_kind
+        )
+
+        decision_ready = bool(self.cfg.decision.enabled and self._decision_client is not None)
+        if deterministic_hit is None and not decision_ready:
+            return None
+        if (
+            deterministic_hit is not None
+            and not immediate_shitpost
+            and self.cfg.decision.verify_deterministic_hits
+            and not decision_ready
+        ):
+            return None
+
+        existing_followups = (
+            [
+                rec.text
+                for rec in self._collect_sender_followups(
+                    session_id,
+                    sender_id,
+                    anchor_mid=message_id,
+                    anchor_ts=msg_ts,
+                    anchor_mono=proc_start_mono,
+                    max_window_seconds=float(self.cfg.roast.followup_hold_seconds),
+                )
+            ]
+            if is_media_or_link and not immediate_shitpost and sender_id
+            else []
+        )
+
+        if is_media_or_link and not immediate_shitpost:
+            initial_texts = ([sender_commentary] if sender_commentary else []) + existing_followups
+            if initial_texts and _is_context_question_commentary("\n".join(initial_texts)):
+                self._stats["skipped_intent"] += 1
+                self._log_info(
+                    "火星出警已撤回（附言/追话为细节提问） session=%s msg=%s",
+                    session_id[:16],
+                    message_id[:16],
+                )
+                return {"triggered": False, "reason": "non_share_intent", "match_kind": hit_kind_hint}
+
+        await self._ensure_event_dedup_loaded()
+        observe_only = bool(self.cfg.roast.observe_only)
+        top_k_review = max(1, int(dcfg.vector_top_k))
+
+        async def _precheck_candidates_dedup() -> Optional[dict[str, Any]]:
+            now_check = time.time()
+            if deterministic_hit is not None:
+                dkey = (session_id, deterministic_hit.entry.entry_id)
+                if dkey in self._active_events:
+                    return {"triggered": False, "reason": "event_pending", "match_kind": deterministic_hit.match_kind}
+                if await self._is_event_deduped_async(dkey, now_check, observe_only=observe_only):
+                    self._stats["skipped_cooldown"] += 1
+                    return {"triggered": False, "reason": "event_dedup", "match_kind": deterministic_hit.match_kind}
+                return None
+            if review_candidates:
+                all_active = True
+                all_blocked = True
+                for cand in review_candidates[:top_k_review]:
+                    ckey = (session_id, cand.entry.entry_id)
+                    if ckey in self._active_events:
+                        continue
+                    all_active = False
+                    if not await self._is_event_deduped_async(ckey, now_check, observe_only=observe_only):
+                        all_blocked = False
+                        break
+                if all_blocked:
+                    if all_active:
+                        return {"triggered": False, "reason": "event_pending", "match_kind": hit_kind_hint}
+                    self._stats["skipped_cooldown"] += 1
+                    return {"triggered": False, "reason": "event_dedup", "match_kind": hit_kind_hint}
+            return None
+
+        pre_dedup = await _precheck_candidates_dedup()
+        if pre_dedup is not None:
+            return pre_dedup
+
+        hold_seconds = float(self.cfg.roast.followup_hold_seconds)
+        should_hold = (
+            hold_seconds > 0.0
+            and is_media_or_link
+            and not immediate_shitpost
+            and bool(sender_id)
+            and (not sender_commentary or is_filler_text(sender_commentary))
+        )
+
+        if is_forward_vector_probe:
+            # 聊天记录合并转发命中向量：同一次 Decision 请求并判「是否命中旧事实(mars)」与「是否搬屎(shitpost)」
+            combined_sp_input = ""
+            if can_check_forward_shitpost and forward_digest is not None:
+                combined_sp_input = forward_digest.analysis_text
+                if forward_digest.image_hashes:
+                    combined_sp_input = await self._enrich_forward_text_with_cached_images(
+                        combined_sp_input,
+                        forward_digest.image_hashes,
+                    )
+            confirmed, decision_label, decision_prob, sp_judgment = await self._verify_with_decision_bundle(
+                current_sender=sender_name,
+                current_summary=summary_text,
+                current_image_hashes=image_hashes,
+                msg_ts=msg_ts,
+                candidates=review_candidates[:top_k_review],
+                sender_text=sender_commentary,
+                followup_texts=existing_followups,
+                forward_chat_log=combined_sp_input,
+            )
+            if sp_judgment is not None:
+                shitpost_checked = True
+                if sp_judgment.is_shitpost(float(self.cfg.decision.min_confidence)):
+                    shitpost_result_is_sp = True
+                    shitpost_prob = sp_judgment.shitpost_probability
+            if confirmed is None:
+                if (sender_commentary or existing_followups) and decision_label == "same_topic_discussion":
                     self._stats["skipped_intent"] += 1
-                    hit_kind = (
-                        deterministic_hit.match_kind
-                        if deterministic_hit is not None
-                        else review_candidates[0].match_kind
-                    )
-                    self._log_info(
-                        "火星出警已撤回（附言/追话为细节提问） session=%s msg=%s",
-                        session_id[:16],
-                        message_id[:16],
-                    )
-                    return {"triggered": False, "reason": "non_share_intent", "match_kind": hit_kind}
+                    return {
+                        "triggered": False,
+                        "reason": "non_share_intent",
+                        "match_kind": hit_kind_hint,
+                        "label": decision_label,
+                        "probability": decision_prob,
+                    }
+                return None
+
+            elapsed_conf = max(0.0, msg_ts - confirmed.entry.timestamp)
+            is_sp, sp_prob = await _check_forward_shitpost_once(confirmed.entry)
+            if is_sp:
+                immediate_shitpost = True
+                self._stats["forward_shitpost_hits"] += 1
+                confirmed = _Candidate(
+                    entry=confirmed.entry,
+                    match_kind="forward_shitpost",
+                    score_desc=f"合并转发命中群内既有事实且判定为搬屎({confirmed.score_desc}, 搬屎概率={sp_prob:.2f})",
+                    deterministic=confirmed.deterministic,
+                )
+                decision_label = "forward_shitpost"
+                decision_prob = sp_prob
+            elif elapsed_conf < min_age_sec:
+                return None
+            elif should_hold:
+                dedup_key_pre = (session_id, confirmed.entry.entry_id)
+                if dedup_key_pre in self._active_events:
+                    return {"triggered": False, "reason": "event_pending", "match_kind": confirmed.match_kind}
+                if await self._is_event_deduped_async(dedup_key_pre, time.time(), observe_only=observe_only):
+                    self._stats["skipped_cooldown"] += 1
+                    return {"triggered": False, "reason": "event_dedup", "match_kind": confirmed.match_kind}
+
+                followup_texts = await self._wait_followup_hold(
+                    session_id=session_id,
+                    group_id=group_id,
+                    sender_id=sender_id,
+                    anchor_mid=message_id,
+                    anchor_ts=msg_ts,
+                    anchor_mono=proc_start_mono,
+                    sender_commentary=sender_commentary,
+                    hold_seconds=hold_seconds,
+                )
+                if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id):
+                    return None
+                if followup_texts and tuple(followup_texts) != tuple(existing_followups):
+                    combined_commentary = "\n".join(([sender_commentary] if sender_commentary else []) + followup_texts)
+                    if _is_context_question_commentary(combined_commentary):
+                        self._stats["skipped_intent"] += 1
+                        self._log_info(
+                            "火星出警已撤回（后续细节提问） session=%s msg=%s",
+                            session_id[:16],
+                            message_id[:16],
+                        )
+                        return {"triggered": False, "reason": "non_share_intent", "match_kind": confirmed.match_kind}
+                    if self.cfg.decision.enabled and self._decision_client is not None:
+                        rechecked, new_label, new_prob = await self._verify_with_decision(
+                            current_sender=sender_name,
+                            current_summary=summary_text,
+                            current_image_hashes=image_hashes,
+                            msg_ts=msg_ts,
+                            candidates=[confirmed],
+                            sender_text=sender_commentary,
+                            followup_texts=followup_texts,
+                        )
+                        if rechecked is None:
+                            self._stats["skipped_intent"] += 1
+                            self._log_info(
+                                "火星出警已撤回（追话后 Decision 复判为 %s, prob=%.2f） session=%s msg=%s",
+                                new_label,
+                                new_prob,
+                                session_id[:16],
+                                message_id[:16],
+                            )
+                            return {
+                                "triggered": False,
+                                "reason": "non_share_intent",
+                                "match_kind": confirmed.match_kind,
+                                "label": new_label,
+                                "probability": new_prob,
+                            }
+                        confirmed, decision_label, decision_prob = rechecked, new_label, new_prob
+        else:
+            # 普通带图/链接与 L0 命中：先挂起收齐追话，再只做一次精判
+            followup_texts = existing_followups
+            if should_hold:
+                followup_texts = await self._wait_followup_hold(
+                    session_id=session_id,
+                    group_id=group_id,
+                    sender_id=sender_id,
+                    anchor_mid=message_id,
+                    anchor_ts=msg_ts,
+                    anchor_mono=proc_start_mono,
+                    sender_commentary=sender_commentary,
+                    hold_seconds=hold_seconds,
+                )
+                if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id):
+                    return None
+                if followup_texts:
+                    combined_commentary = "\n".join(([sender_commentary] if sender_commentary else []) + followup_texts)
+                    if _is_context_question_commentary(combined_commentary):
+                        self._stats["skipped_intent"] += 1
+                        self._log_info(
+                            "火星出警已撤回（后续细节提问） session=%s msg=%s",
+                            session_id[:16],
+                            message_id[:16],
+                        )
+                        return {"triggered": False, "reason": "non_share_intent", "match_kind": hit_kind_hint}
+                post_hold_dedup = await _precheck_candidates_dedup()
+                if post_hold_dedup is not None:
+                    return post_hold_dedup
 
             if deterministic_hit is not None:
                 if immediate_shitpost:
@@ -1381,7 +1591,6 @@ class MarsDetectorPlugin(MaiBotPlugin):
                     decision_label = "forward_shitpost"
                     decision_prob = shitpost_prob
                 elif self.cfg.decision.verify_deterministic_hits:
-                    # 强制精判开启时严格 fail-closed：客户端不可用绝不绕过直接出警
                     if not self.cfg.decision.enabled or self._decision_client is None:
                         confirmed = None
                         decision_label = "no_client"
@@ -1394,13 +1603,26 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             msg_ts=msg_ts,
                             candidates=[deterministic_hit],
                             sender_text=sender_commentary,
-                            followup_texts=existing_followups,
+                            followup_texts=followup_texts,
                         )
-                        already_verified_followups = tuple(existing_followups)
+                        if (
+                            confirmed is None
+                            and is_media_or_link
+                            and (sender_commentary or followup_texts)
+                            and decision_label == "same_topic_discussion"
+                        ):
+                            self._stats["skipped_intent"] += 1
+                            return {
+                                "triggered": False,
+                                "reason": "non_share_intent",
+                                "match_kind": deterministic_hit.match_kind,
+                                "label": decision_label,
+                                "probability": decision_prob,
+                            }
                 else:
                     need_intent_decision = (
                         is_media_or_link
-                        and bool(sender_commentary or existing_followups)
+                        and bool(sender_commentary or followup_texts)
                         and self.cfg.decision.enabled
                         and self._decision_client is not None
                     )
@@ -1412,9 +1634,8 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             msg_ts=msg_ts,
                             candidates=[deterministic_hit],
                             sender_text=sender_commentary,
-                            followup_texts=existing_followups,
+                            followup_texts=followup_texts,
                         )
-                        already_verified_followups = tuple(existing_followups)
                         if confirmed is None:
                             self._stats["skipped_intent"] += 1
                             return {
@@ -1433,14 +1654,33 @@ class MarsDetectorPlugin(MaiBotPlugin):
                         current_summary=summary_text,
                         current_image_hashes=image_hashes,
                         msg_ts=msg_ts,
-                        candidates=review_candidates[: max(1, int(dcfg.vector_top_k))],
+                        candidates=review_candidates[:top_k_review],
                         sender_text=sender_commentary if is_media_or_link else "",
-                        followup_texts=existing_followups if is_media_or_link else (),
+                        followup_texts=followup_texts if is_media_or_link else (),
                     )
-                    already_verified_followups = tuple(existing_followups)
+                    if (
+                        confirmed is None
+                        and is_media_or_link
+                        and (sender_commentary or followup_texts)
+                        and decision_label == "same_topic_discussion"
+                    ):
+                        self._stats["skipped_intent"] += 1
+                        self._log_info(
+                            "火星出警已撤回（追话后 Decision 判为 %s, prob=%.2f） session=%s msg=%s",
+                            decision_label,
+                            decision_prob,
+                            session_id[:16],
+                            message_id[:16],
+                        )
+                        return {
+                            "triggered": False,
+                            "reason": "non_share_intent",
+                            "match_kind": hit_kind_hint,
+                            "label": decision_label,
+                            "probability": decision_prob,
+                        }
 
-            # 首次合并转发经 L1/L2 命中群内既有事实时，同样过一次搬屎判定：确认搬屎则立刻出警，非搬屎则仍须满 min_age_minutes
-            if confirmed is not None and not immediate_shitpost and forward_digest is not None:
+            if confirmed is not None and not immediate_shitpost and forward_digest is not None and not shitpost_checked:
                 elapsed_conf = max(0.0, msg_ts - confirmed.entry.timestamp)
                 is_sp, sp_prob = await _check_forward_shitpost_once(confirmed.entry)
                 if is_sp:
@@ -1460,73 +1700,12 @@ class MarsDetectorPlugin(MaiBotPlugin):
         if confirmed is None:
             return None
 
-        await self._ensure_event_dedup_loaded()
         dedup_key = (session_id, confirmed.entry.entry_id)
         if dedup_key in self._active_events:
             return {"triggered": False, "reason": "event_pending", "match_kind": confirmed.match_kind}
-        if await self._is_event_deduped_async(dedup_key, time.time(), observe_only=bool(self.cfg.roast.observe_only)):
+        if await self._is_event_deduped_async(dedup_key, time.time(), observe_only=observe_only):
             self._stats["skipped_cooldown"] += 1
             return {"triggered": False, "reason": "event_dedup", "match_kind": confirmed.match_kind}
-
-        # 5.5 裸图 / 裸链 / 语气词配图命中先挂起等待同一发送者补发说明或提问，再复核意图（重复搬屎跳过挂起立刻出警）
-        hold_seconds = float(self.cfg.roast.followup_hold_seconds)
-        should_hold = (
-            hold_seconds > 0.0
-            and is_media_or_link
-            and not immediate_shitpost
-            and bool(sender_id)
-            and (not sender_commentary or is_filler_text(sender_commentary))
-        )
-        if should_hold:
-            followup_texts = await self._wait_followup_hold(
-                session_id=session_id,
-                group_id=group_id,
-                sender_id=sender_id,
-                anchor_mid=message_id,
-                anchor_ts=msg_ts,
-                anchor_mono=proc_start_mono,
-                sender_commentary=sender_commentary,
-                hold_seconds=hold_seconds,
-            )
-            if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id):
-                return None
-            if followup_texts and tuple(followup_texts) != already_verified_followups:
-                combined_commentary = "\n".join(([sender_commentary] if sender_commentary else []) + followup_texts)
-                if _is_context_question_commentary(combined_commentary):
-                    self._stats["skipped_intent"] += 1
-                    self._log_info(
-                        "火星出警已撤回（后续细节提问） session=%s msg=%s",
-                        session_id[:16],
-                        message_id[:16],
-                    )
-                    return {"triggered": False, "reason": "non_share_intent", "match_kind": confirmed.match_kind}
-                if self.cfg.decision.enabled and self._decision_client is not None:
-                    rechecked, new_label, new_prob = await self._verify_with_decision(
-                        current_sender=sender_name,
-                        current_summary=summary_text,
-                        current_image_hashes=image_hashes,
-                        msg_ts=msg_ts,
-                        candidates=[confirmed],
-                        sender_text=sender_commentary,
-                        followup_texts=followup_texts,
-                    )
-                    if rechecked is None:
-                        self._stats["skipped_intent"] += 1
-                        self._log_info(
-                            "火星出警已撤回（追话后 Decision 复判为 %s, prob=%.2f） session=%s msg=%s",
-                            new_label,
-                            new_prob,
-                            session_id[:16],
-                            message_id[:16],
-                        )
-                        return {
-                            "triggered": False,
-                            "reason": "non_share_intent",
-                            "match_kind": confirmed.match_kind,
-                            "label": new_label,
-                            "probability": new_prob,
-                        }
-                    confirmed, decision_label, decision_prob = rechecked, new_label, new_prob
 
         # 相同事件合并，不同事件在同群依次检查实际投递后的冷却。
         if dedup_key in self._active_events:
@@ -2471,7 +2650,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
             return " / ".join(parts)[:600]
         return summary_text
 
-    async def _verify_with_decision(
+    async def _verify_with_decision_bundle(
         self,
         *,
         current_sender: str,
@@ -2481,10 +2660,11 @@ class MarsDetectorPlugin(MaiBotPlugin):
         candidates: list[_Candidate],
         sender_text: str = "",
         followup_texts: Sequence[str] = (),
-    ) -> tuple[Optional[_Candidate], str, float]:
+        forward_chat_log: str = "",
+    ) -> tuple[Optional[_Candidate], str, float, Optional[ShitpostJudgment]]:
         client = self._decision_client
         if client is None or not candidates:
-            return None, "no_client", 0.0
+            return None, "no_client", 0.0, None
 
         resolved_current = await self._resolve_display_summary(current_summary, current_image_hashes)
         sender_aliases: dict[str, str] = {}
@@ -2530,22 +2710,55 @@ class MarsDetectorPlugin(MaiBotPlugin):
         if clean_followups:
             current_payload["followup_texts"] = clean_followups[:5]
 
-        state = {
+        state: dict[str, Any] = {
             "current": current_payload,
             "candidates": payload_candidates,
         }
+        clean_fwd_log = redact(str(forward_chat_log or "").strip())
+        include_shitpost = bool(clean_fwd_log)
+        if include_shitpost:
+            state["forward_chat_log"] = clean_fwd_log
+
         candidate_ids = list(cid_map.keys())
         self._stats["l2_decision_calls"] += 1
-        judgment = await client.judge(state, candidate_ids, logger=self._logger())
+        async with self._decision_sem:
+            judgment = await client.judge(
+                state,
+                candidate_ids,
+                logger=self._logger(),
+                include_shitpost=include_shitpost,
+            )
         if judgment is None:
-            return None, "error", 0.0
+            return None, "error", 0.0, None
         if judgment.is_mars(float(self.cfg.decision.min_confidence)):
             self._stats["l2_decision_mars"] += 1
             chosen = cid_map.get(judgment.matched_candidate_id) or candidates[0]
-            return chosen, judgment.label, judgment.probability
+            return chosen, judgment.label, judgment.probability, judgment.shitpost
 
         self._stats["l2_decision_rejected"] += 1
-        return None, judgment.label, judgment.probability
+        return None, judgment.label, judgment.probability, judgment.shitpost
+
+    async def _verify_with_decision(
+        self,
+        *,
+        current_sender: str,
+        current_summary: str,
+        current_image_hashes: Sequence[str] = (),
+        msg_ts: float,
+        candidates: list[_Candidate],
+        sender_text: str = "",
+        followup_texts: Sequence[str] = (),
+    ) -> tuple[Optional[_Candidate], str, float]:
+        chosen, label, prob, _ = await self._verify_with_decision_bundle(
+            current_sender=current_sender,
+            current_summary=current_summary,
+            current_image_hashes=current_image_hashes,
+            msg_ts=msg_ts,
+            candidates=candidates,
+            sender_text=sender_text,
+            followup_texts=followup_texts,
+        )
+        return chosen, label, prob
 
     # ------------------------------------------------------------------ 纯官方 MaiBot SDK 能力调用
 

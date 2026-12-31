@@ -303,7 +303,7 @@ def _make_mock_decision_client(
                         "probabilities": {me_choice: 0.9},
                     }
             return httpx.Response(200, json={"answers": intent_answers})
-        if "shitpost" in parsed_body["questions"]:
+        if "shitpost" in parsed_body["questions"] and "mars" not in parsed_body["questions"]:
             if callable(shitpost_router):
                 s_choice, s_prob = shitpost_router(json.loads(parsed_body["input"]))
             elif shitpost_choice is not None:
@@ -337,6 +337,19 @@ def _make_mock_decision_client(
                 "type": "choice",
                 "choice": best_candidate,
                 "probabilities": {best_candidate: 0.9},
+            }
+        if "shitpost" in parsed_body["questions"]:
+            if callable(shitpost_router):
+                s_choice, s_prob = shitpost_router(json.loads(parsed_body["input"]))
+            elif shitpost_choice is not None:
+                s_choice, s_prob = shitpost_choice, prob
+            else:
+                s_choice, s_prob = "normal_share", 0.90
+            s_other = "normal_share" if s_choice == "shitpost" else "shitpost"
+            answers["shitpost"] = {
+                "type": "choice",
+                "choice": s_choice,
+                "probabilities": {s_choice: s_prob, s_other: max(0.0, 1.0 - s_prob)},
             }
         return httpx.Response(200, json={"answers": answers})
 
@@ -3091,8 +3104,8 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 self.assertFalse(res_ask["triggered"])
                 self.assertEqual(res_ask["reason"], "non_share_intent")
                 self.assertEqual(len(ctx.sent_hybrids), 0)
-                # L2 初判调用了 1 次，追问命中高确定性细节提问快路径，未额外发第 2 次 Decision
-                self.assertEqual(len(captured), 1)
+                # 先挂起再精判：追问直接命中细节提问快路径撤警，全程 0 次 Decision 调用
+                self.assertEqual(len(captured), 0)
 
                 # Case 2：复现真实 22:59:01 / 22:59:12 竞态 —— 裸图尚在等待 VLM 识图时，追问“人设是谁”已先到达
                 captured.clear()
@@ -3167,6 +3180,8 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 self.assertFalse(res_comment["triggered"])
                 self.assertEqual(res_comment["reason"], "non_share_intent")
                 self.assertEqual(res_comment["label"], "same_topic_discussion")
+                # 先挂起收齐两句感慨后统一精判，全程仅 1 次 Decision 调用（非挂起前+挂起后 2 次）
+                self.assertEqual(len(captured), 1)
                 recheck_payload = json.loads(captured[-1]["body"]["input"])
                 self.assertEqual(recheck_payload["current"]["followup_texts"], ["我丢", "可惜不是扳机社了"])
                 self.assertEqual(len(ctx.sent_hybrids), 0)
@@ -3468,6 +3483,7 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 self.assertEqual(second_res["match_kind"], "forward_shitpost")
                 self.assertLess(elapsed_wall, 1.5, "重复搬屎必须跳过 5 秒挂起窗口立刻出警")
                 self.assertEqual(plugin._stats["forward_shitpost_hits"], 1)
+                self.assertEqual(plugin._stats["l2_decision_calls"], len(captured))
                 self.assertIn("搬屎", str(ctx.llm_generate_calls[-1]["prompt"]))
 
                 # 3c. 第三人再转同一段搬屎记录 -> 仍受持久化 event_dedup 保护，不重复刷屏
@@ -4053,6 +4069,266 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
             self.assertEqual(meta["ui_type"], "select")
             self.assertTrue(meta["choices"])
             self.assertTrue(meta["x-option-labels"])
+
+    def test_hold_before_single_decision_and_forward_vector_probe_first(self) -> None:
+        """验证：1）普通裸图先挂起再单次精判（含强制精判）；2）聊天记录合并转发命中向量直接先精判再判搬屎并跳过挂起。"""
+        import json
+
+        async def _run() -> None:
+            t0 = 1_700_000_000.0
+            h_img = "ab" * 32
+            ctx = _FakeNativeCtx(
+                self._tmp,
+                image_rows={
+                    h_img: {
+                        "image_hash": h_img,
+                        "vlm_processed": True,
+                        "is_banned": False,
+                        "description": "【截图】《魔法少女小圆》剧场版定档预告海报公开",
+                    },
+                },
+                embeddings={
+                    "剧场版定档": [1.0, 0.0, 0.0, 0.0],
+                    "羊宫妃那": [0.0, 1.0, 0.0, 0.0],
+                    "作画回汇总": [0.0, 0.0, 1.0, 0.0],
+                },
+            )
+            captured: list[dict[str, Any]] = []
+
+            def mars_router(payload: dict[str, Any]) -> tuple[str, float]:
+                cur = payload.get("current") or {}
+                followups = cur.get("followup_texts") or []
+                if any("画风" in x for x in followups):
+                    return ("same_topic_discussion", 0.93)
+                return ("same_news_or_meme", 0.94)
+
+            def shitpost_router(payload: dict[str, Any]) -> tuple[str, float]:
+                text = str(payload.get("forward_chat_log") or "")
+                if "传出去" in text or "尬吹" in text:
+                    return ("shitpost", 0.95)
+                return ("normal_share", 0.94)
+
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.roast.planner_first = False
+            cfg.roast.followup_hold_seconds = 0.25
+            cfg.roast.group_cooldown_seconds = 10
+            cfg.roast.event_dedup_seconds = 0
+            cfg.detection.min_age_minutes = 30.0
+            cfg.decision.verify_deterministic_hits = True
+            dc = _make_mock_decision_client(
+                captured=captured,
+                mars_router=mars_router,
+                shitpost_router=shitpost_router,
+            )
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc, disable_hold=False)
+            try:
+                # 历史原消息：原图 h_img + 羊宫妃那新闻 + 作画回汇总
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_h_img",
+                        sender_id="u0",
+                        timestamp=t0,
+                        image_items=[{"hash": h_img}],
+                    ),
+                    index_only=True,
+                )
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_ygfn",
+                        sender_id="u0",
+                        timestamp=t0 + 100.0,
+                        text="羊宫妃那实装公主连结卡池后日服流水榜单截图",
+                    ),
+                    index_only=True,
+                )
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_sakuga",
+                        sender_id="u0",
+                        timestamp=t0 + 200.0,
+                        text="本季动画优秀作画回汇总与原画师表整理",
+                    ),
+                    index_only=True,
+                )
+
+                # 1) 开启 verify_deterministic_hits=True，裸图命中原图先挂起，期间用户追评“画风感觉还行” -> 仅调用 1 次 Decision 并撤警
+                captured.clear()
+                t1 = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="m_det_hold",
+                            sender_id="u1",
+                            timestamp=t0 + 7200.0,
+                            image_items=[{"hash": h_img}],
+                        )
+                    )
+                )
+                await asyncio.sleep(0.03)
+                # 挂起尚未结束前，不应提前触发 Decision
+                self.assertEqual(len(captured), 0)
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_det_follow",
+                        sender_id="u1",
+                        timestamp=t0 + 7205.0,
+                        text="这画风感觉还行",
+                    )
+                )
+                res1 = await asyncio.wait_for(t1, 1.5)
+                assert res1 is not None
+                self.assertFalse(res1["triggered"])
+                self.assertEqual(res1["reason"], "non_share_intent")
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(json.loads(captured[0]["body"]["input"])["current"]["followup_texts"], ["这画风感觉还行"])
+
+                # 2) 聊天记录合并转发命中向量（且挂起窗口很大=5s）：直接先精判一遍 + 判搬屎 -> 跳过 5s 挂起与 30m 最小间隔立刻出警
+                captured.clear()
+                cfg.roast.followup_hold_seconds = 5.0
+                fwd_sp = [
+                    {
+                        "user_nickname": "外群人",
+                        "message_id": "fn_1",
+                        "content": [{"type": "text", "data": "传出去 羊宫妃那实装后尬吹登顶力压fgo"}],
+                    },
+                    {
+                        "user_nickname": "外群人2",
+                        "message_id": "fn_2",
+                        "content": [{"type": "text", "data": "这也太逆天了笑死"}],
+                    },
+                ]
+                t_start = time.monotonic()
+                res2 = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_fwd_vec_sp",
+                        sender_id="u2",
+                        timestamp=t0 + 160.0,  # 距 orig_ygfn 仅 60 秒 (< 30 分钟)
+                        forward_nodes=fwd_sp,
+                    )
+                )
+                elapsed_wall = time.monotonic() - t_start
+                assert res2 is not None
+                self.assertTrue(res2["triggered"])
+                self.assertEqual(res2["match_kind"], "forward_shitpost")
+                self.assertLess(elapsed_wall, 1.5, "合并转发命中向量后应立刻先精判并判搬屎，跳过 5 秒挂起")
+                # 单次 Decision 请求并判 mars + shitpost = 仅 1 次请求
+                self.assertEqual(len(captured), 1)
+                self.assertIn("mars", captured[0]["body"]["questions"])
+                self.assertIn("shitpost", captured[0]["body"]["questions"])
+                self.assertIn("forward_chat_log", json.loads(captured[0]["body"]["input"]))
+
+                # 3) 正常聊天记录合并转发命中向量且满最小间隔：单次并判确认非搬屎 -> 挂起但无追话 -> 不重复请求
+                captured.clear()
+                plugin._group_last_roast.clear()
+                cfg.roast.followup_hold_seconds = 0.2
+                fwd_norm = [
+                    {
+                        "user_nickname": "整理君",
+                        "message_id": "fn_n1",
+                        "content": [{"type": "text", "data": "本季动画优秀作画回汇总与原画师表分享整理"}],
+                    },
+                    {
+                        "user_nickname": "整理君",
+                        "message_id": "fn_n2",
+                        "content": [{"type": "text", "data": "按集数列出了主要担当原画师名单"}],
+                    },
+                ]
+                res3 = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_fwd_vec_norm",
+                        sender_id="u3",
+                        timestamp=t0 + 7500.0,
+                        forward_nodes=fwd_norm,
+                    )
+                )
+                assert res3 is not None
+                self.assertTrue(res3["triggered"])
+                self.assertEqual(res3["match_kind"], "vector_decision")
+                # 单次并判 mars + shitpost = 仅 1 次请求，挂起沉默不追加第 2 次
+                self.assertEqual(len(captured), 1)
+
+                # 4) 后台队列满时，on_message_received 仍优先记录追话并唤醒撤警（不会因队列满漏撤警）
+                import _slowpoke_test_pkg.plugin as plugin_mod
+
+                captured.clear()
+                plugin._group_last_roast.clear()
+                cfg.roast.followup_hold_seconds = 0.25
+                t_full = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="m_qfull_img",
+                            sender_id="u_qfull",
+                            timestamp=t0 + 7800.0,
+                            image_items=[{"hash": h_img}],
+                        )
+                    )
+                )
+                await asyncio.sleep(0.03)
+                orig_max_bg = plugin_mod._MAX_BG_TASKS
+                plugin_mod._MAX_BG_TASKS = 0
+                try:
+                    await plugin.on_receive_after_process(
+                        message=_make_group_msg(
+                            message_id="m_qfull_ask",
+                            sender_id="u_qfull",
+                            timestamp=t0 + 7804.0,
+                            text="人设是谁",
+                        )
+                    )
+                finally:
+                    plugin_mod._MAX_BG_TASKS = orig_max_bg
+                res_qfull = await asyncio.wait_for(t_full, 1.5)
+                assert res_qfull is not None
+                self.assertFalse(res_qfull["triggered"])
+                self.assertEqual(res_qfull["reason"], "non_share_intent")
+                self.assertEqual(len(captured), 0)
+
+                # 5) 独立 _decision_sem 将同时并发的 Decision 精判限制在 4 槽以内
+                active_cnt = 0
+                peak_cnt = 0
+                orig_judge = dc.judge
+
+                async def _slow_judge(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal active_cnt, peak_cnt
+                    active_cnt += 1
+                    peak_cnt = max(peak_cnt, active_cnt)
+                    try:
+                        await asyncio.sleep(0.03)
+                        return await orig_judge(*args, **kwargs)
+                    finally:
+                        active_cnt -= 1
+
+                dc.judge = _slow_judge  # type: ignore[method-assign]
+                try:
+                    orig_entry = plugin._ensure_store().find_by_image_hashes(
+                        "s_group_1", [h_img], min_ts=0.0, max_ts=t0 + 100.0
+                    )
+                    assert orig_entry is not None
+                    cand = plugin_mod._Candidate(
+                        entry=orig_entry[0],
+                        match_kind="image_hash",
+                        score_desc="same",
+                        deterministic=True,
+                    )
+                    await asyncio.gather(
+                        *[
+                            plugin._verify_with_decision(
+                                current_sender=f"u{i}",
+                                current_summary="剧场版定档预告海报公开",
+                                msg_ts=t0 + 8000.0,
+                                candidates=[cand],
+                            )
+                            for i in range(8)
+                        ]
+                    )
+                    self.assertLessEqual(peak_cnt, 4)
+                    self.assertEqual(peak_cnt, 4)
+                finally:
+                    dc.judge = orig_judge  # type: ignore[method-assign]
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
 
 if __name__ == "__main__":
     unittest.main()
