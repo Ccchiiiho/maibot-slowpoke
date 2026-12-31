@@ -23,7 +23,7 @@ _MATCH_REASON_LABELS: dict[str, str] = {
     "vector_decision": "搬运了群里早讨论过的同一条情报/旧闻/旧图内容",
     "forward_exact": "转发了群里早发过的同一条合并聊天记录",
     "forward_overlap": "转发了群里早发过的同一段合并聊天记录",
-    "forward_shitpost": "往群里重复搬屎（转发了群里已经搬过的同一条逆天/节奏聊天记录）",
+    "forward_shitpost": "往群里搬屎且撞车了群里早发过的内容（转发逆天/节奏/抽象聊天记录）",
 }
 
 
@@ -75,7 +75,7 @@ def build_template_fallback(fact: MarsFactCard) -> str:
         return f"这事群里{elapsed}就聊过啦。"
     who = "你自己" if fact.same_sender else (fact.origin_sender or "群友")
     if fact.match_kind == "forward_shitpost":
-        return f"别重复搬屎啦，这条聊天记录 {elapsed}{who} 就已经往群里搬过一遍了。"
+        return f"别往群里搬屎啦，这事 {elapsed}{who} 就已经在群里发过了。"
     return f"火星救援一下，这条 {elapsed}{who} 就已经在群里发过啦。"
 
 
@@ -165,8 +165,8 @@ class MarsRoaster:
         )
         if fact.match_kind == "forward_shitpost":
             persona_lines.append(
-                "附加罪名：对方不光火星了，还在往群里重复搬屎（转发了群里已经搬过的同一条逆天/节奏聊天记录）。"
-                "吐槽时请顺嘴点破对方在“重复搬屎”，保持群友互损口吻，不要人身攻击。"
+                "附加罪名：对方不光火星了，还在用合并聊天记录往群里搬屎（转发逆天/节奏/抽象乐子聊天记录）。"
+                "吐槽时请顺嘴点破对方在“搬屎”，保持群友互损口吻，不要人身攻击。"
             )
 
         card = {

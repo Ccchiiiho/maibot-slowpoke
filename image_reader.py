@@ -99,11 +99,22 @@ def compute_dhash_from_bytes(raw: bytes) -> str:
         return ""
     if len(pixels) != 72:
         return ""
+    p_min = min(pixels)
+    p_max = max(pixels)
+    if p_max - p_min < 16:
+        return ""
+    mean = sum(pixels) / 72.0
+    variance = sum((p - mean) ** 2 for p in pixels) / 72.0
+    if variance < 25.0:
+        return ""
     bits = 0
     for row in range(8):
         offset = row * 9
         for col in range(8):
             bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
+    pop = bits.bit_count()
+    if pop < 4 or pop > 60:
+        return ""
     return f"{bits:016x}"
 
 

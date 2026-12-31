@@ -641,7 +641,8 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 self.assertEqual(api_names, {"get_status"})
                 self.assertNotIn("complete_images", api_names)
 
-                # 两条原生图片消息直接走宿主 Images 表完成精确去重，无需任何跨插件补录协议
+                # 两条原生图片消息直接走宿主 Images 表完成精确去重，无需任何跨插件补录协议；
+                # 旧图 + 新图的多图组合不再被单图 SHA-256 误判，整组重发才会触发精确去重
                 await plugin.on_receive_after_process(
                     message=_make_group_msg(message_id="m1", image_items=[{"hash": first}])
                 )
@@ -651,6 +652,16 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                         message_id="m2",
                         sender_id="u2",
                         timestamp=1_700_007_200.0,
+                        image_items=[{"hash": first}, {"hash": second}],
+                    )
+                )
+                await asyncio.gather(*list(plugin._bg_tasks))
+                self.assertEqual(plugin._stats["roasts_sent"], 0)
+                await plugin.on_receive_after_process(
+                    message=_make_group_msg(
+                        message_id="m3",
+                        sender_id="u3",
+                        timestamp=1_700_014_400.0,
                         image_items=[{"hash": first}, {"hash": second}],
                     )
                 )
@@ -3333,9 +3344,9 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
             origin_summary="【合并转发(3条)】外群逆天暴论",
         )
         shitpost_msgs = roaster.build_messages(persona, shitpost_fact)
-        self.assertIn("重复搬屎", shitpost_msgs[0]["content"])
-        self.assertIn("重复搬屎", shitpost_msgs[1]["content"])
-        self.assertIn("重复搬屎", build_template_fallback(shitpost_fact))
+        self.assertIn("搬屎", shitpost_msgs[0]["content"])
+        self.assertIn("搬屎", shitpost_msgs[1]["content"])
+        self.assertIn("搬屎", build_template_fallback(shitpost_fact))
 
         # 2. 合并转发指纹提取：不同 message_id/群名片产出一致指纹，纯 [xml] 噪点被过滤
         shitpost_nodes_a = [
@@ -3457,7 +3468,7 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 self.assertEqual(second_res["match_kind"], "forward_shitpost")
                 self.assertLess(elapsed_wall, 1.5, "重复搬屎必须跳过 5 秒挂起窗口立刻出警")
                 self.assertEqual(plugin._stats["forward_shitpost_hits"], 1)
-                self.assertIn("重复搬屎", str(ctx.llm_generate_calls[-1]["prompt"]))
+                self.assertIn("搬屎", str(ctx.llm_generate_calls[-1]["prompt"]))
 
                 # 3c. 第三人再转同一段搬屎记录 -> 仍受持久化 event_dedup 保护，不重复刷屏
                 plugin._group_last_roast.clear()
@@ -3607,7 +3618,7 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 dc2 = _make_mock_decision_client(
                     captured=captured,
                     shitpost_router=lambda p: ("shitpost", 0.94)
-                    if "传出去" in str(p.get("forward_chat_log") or "")
+                    if ("传出去" in str(p.get("forward_chat_log") or "") or "尬吹" in str(p.get("forward_chat_log") or ""))
                     else ("normal_share", 0.95),
                 )
                 plugin._decision_client = dc2
@@ -3666,6 +3677,109 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                     self.assertTrue(res_pimg["triggered"])
                     self.assertEqual(res_pimg["match_kind"], "forward_shitpost")
                     self.assertIn("外群拿旧图造假引战聊天截图", str(captured[-1]["body"]["input"]))
+
+                    # 3g. 首次合并转发撞上群里先前发过的【单图】（L0 内嵌图哈希）-> 即使仅隔 20 秒也过搬屎判定立刻出警
+                    single_img_hash = "d" * 64
+                    ctx.image_rows[single_img_hash] = {
+                        "image_hash": single_img_hash,
+                        "vlm_processed": True,
+                        "is_banned": False,
+                        "description": "【截图】2018年旧畅销榜截图",
+                    }
+                    plugin._group_last_roast.clear()
+                    captured.clear()
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="orig_single_chart",
+                            sender_id="u1",
+                            timestamp=t0 + 30000.0,
+                            image_items=[{"hash": single_img_hash}],
+                        ),
+                        index_only=True,
+                    )
+                    first_fwd_hitting_img = [
+                        {
+                            "user_nickname": "外群人",
+                            "message_id": "fi_1",
+                            "content": [{"type": "image", "hash": single_img_hash, "data": ""}],
+                        },
+                        {
+                            "user_nickname": "外群人",
+                            "message_id": "fi_2",
+                            "content": [{"type": "text", "data": "传出去 拿旧图也能登顶"}],
+                        },
+                    ]
+                    t_s3 = time.monotonic()
+                    res_fwd_img = await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_first_hit_img",
+                            sender_id="u2",
+                            timestamp=t0 + 30020.0,
+                            forward_nodes=first_fwd_hitting_img,
+                        )
+                    )
+                    self.assertLess(time.monotonic() - t_s3, 1.5)
+                    assert res_fwd_img is not None
+                    self.assertTrue(res_fwd_img["triggered"])
+                    self.assertEqual(res_fwd_img["match_kind"], "forward_shitpost")
+                    self.assertEqual(res_fwd_img["origin_message_id"], "orig_single_chart")
+
+                    # 3h. 首次合并转发经 L1/L2 撞上群里先前发过的【纯文字事实】-> 判搬屎则跳过 min_age 与挂起立刻出警；
+                    #     非搬屎的普通合并转发在 min_age 内撞上同事实则放行不误炸
+                    ctx.embeddings["某游戏登顶公告"] = [0.0, 0.0, -1.0, 0.0]
+                    ctx.embeddings["外群尬吹某游戏登顶"] = [0.0, 0.0, -1.0, 0.0]
+                    ctx.embeddings["正经分析某游戏登顶"] = [0.0, 0.0, -1.0, 0.0]
+                    plugin._group_last_roast.clear()
+                    captured.clear()
+                    await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="orig_plain_fact",
+                            sender_id="u1",
+                            timestamp=t0 + 40000.0,
+                            text="官方发布某游戏登顶公告并公开新活动详情",
+                        ),
+                        index_only=True,
+                    )
+                    # 非搬屎普通转发仅隔 20 秒 -> 放行不出警
+                    normal_fwd_text = [
+                        {
+                            "user_nickname": "分析佬",
+                            "message_id": "fn_1",
+                            "content": [{"type": "text", "data": "正经分析某游戏登顶背后的流水与活动结构"}],
+                        }
+                    ]
+                    self.assertIsNone(
+                        await plugin.process_group_message(
+                            _make_group_msg(
+                                message_id="fwd_norm_hit_txt",
+                                sender_id="u3",
+                                timestamp=t0 + 40020.0,
+                                forward_nodes=normal_fwd_text,
+                            )
+                        )
+                    )
+                    # 搬屎首次转发仅隔 40 秒 -> 经 L1/L2 命中先前文字 + 搬屎判定确认 -> 跳过 30m 间隔与 5s 挂起立刻出警！
+                    shitpost_fwd_text = [
+                        {
+                            "user_nickname": "乐子人",
+                            "message_id": "fs_1",
+                            "content": [{"type": "text", "data": "外群尬吹某游戏登顶宇宙第一，全网笑疯"}],
+                        }
+                    ]
+                    t_s4 = time.monotonic()
+                    res_fwd_txt = await plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="fwd_sp_hit_txt",
+                            sender_id="u4",
+                            timestamp=t0 + 40040.0,
+                            forward_nodes=shitpost_fwd_text,
+                        )
+                    )
+                    self.assertLess(time.monotonic() - t_s4, 1.5)
+                    assert res_fwd_txt is not None
+                    self.assertTrue(res_fwd_txt["triggered"])
+                    self.assertEqual(res_fwd_txt["match_kind"], "forward_shitpost")
+                    self.assertEqual(res_fwd_txt["origin_message_id"], "orig_plain_fact")
                 finally:
                     plugin._decision_client = orig_router
                     await dc2.close()
@@ -3673,6 +3787,272 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
                 await plugin.on_unload()
 
         asyncio.run(_run())
+
+    def test_nine_audit_fixes_multi_hash_dhash_failclosed_redact_backfill_dedup_observe_quiet(self) -> None:
+        """回归验证 9 项审查修复：多图 SHA-256 整组匹配、纯色图 dHash 过滤、强制精判 fail-closed、常规精判脱敏、积压>6与带配文图片补录、超4096回查库、观察模式隔离、频率异常静默。"""
+        import json
+
+        # 1. 纯黑 / 纯白低信息量图禁止生成 dHash（避免 0000000000000000 碰撞）
+        def _solid_png(rgb: tuple[int, int, int]) -> bytes:
+            buf = BytesIO()
+            Image.new("RGB", (180, 120), rgb).save(buf, format="PNG")
+            return buf.getvalue()
+
+        black_bytes = _solid_png((0, 0, 0))
+        white_bytes = _solid_png((255, 255, 255))
+        self.assertEqual(compute_dhash_from_bytes(black_bytes), "")
+        self.assertEqual(compute_dhash_from_bytes(white_bytes), "")
+
+        async def _run() -> None:
+            t0 = 1_700_000_000.0
+            h_a, h_b, h_c = "a" * 64, "b" * 64, "c" * 64
+            h_blk = hashlib.sha256(black_bytes).hexdigest()
+            h_wht = hashlib.sha256(white_bytes).hexdigest()
+
+            # 2. 多图 SHA-256 整组匹配 + 纯黑白图不碰撞 + 强制精判缺客户端 fail-closed + 观察模式隔离 + 频率异常静默
+            ctx = _FakeNativeCtx(
+                self._tmp,
+                image_bytes={h_blk: black_bytes, h_wht: white_bytes},
+            )
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.roast.planner_first = False
+            cfg.detection.image_wait_seconds = 0.0
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=None)
+            try:
+                # 2a. 纯黑图入库，2 小时后发纯白图 -> 不触发 dHash 误报
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="m_blk", sender_id="u1", timestamp=t0, image_items=[{"hash": h_blk}]),
+                    index_only=True,
+                )
+                res_wht = await plugin.process_group_message(
+                    _make_group_msg(message_id="m_wht", sender_id="u2", timestamp=t0 + 7200, image_items=[{"hash": h_wht}])
+                )
+                self.assertIsNone(res_wht)
+
+                # 2b. 上午发主视觉 A，下午发 A+B+C -> 不误触发 SHA-256；傍晚再发 A+B+C -> 整组命中
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="m_kv_a", sender_id="u1", timestamp=t0, image_items=[{"hash": h_a}]),
+                    index_only=True,
+                )
+                res_abc_first = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_kv_abc1",
+                        sender_id="u2",
+                        timestamp=t0 + 7200,
+                        image_items=[{"hash": h_a}, {"hash": h_b}, {"hash": h_c}],
+                    )
+                )
+                self.assertIsNone(res_abc_first)
+                res_abc_dup = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_kv_abc2",
+                        sender_id="u3",
+                        timestamp=t0 + 14400,
+                        image_items=[{"hash": h_a}, {"hash": h_b}, {"hash": h_c}],
+                    )
+                )
+                assert res_abc_dup is not None
+                self.assertTrue(res_abc_dup["triggered"])
+                self.assertEqual(res_abc_dup["match_kind"], "image_hash")
+
+                # 2c. 强制精判 verify_deterministic_hits=True 且客户端为 None -> 严格 fail-closed 不出警
+                plugin._group_last_roast.clear()
+                plugin._event_last_roast.clear()
+                cfg.decision.verify_deterministic_hits = True
+                res_fc = await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="m_kv_fc",
+                        sender_id="u4",
+                        timestamp=t0 + 21600,
+                        image_items=[{"hash": h_a}],
+                    )
+                )
+                self.assertIsNone(res_fc)
+                cfg.decision.verify_deterministic_hits = False
+
+                # 2d. 观察模式命中后切回正式模式 -> 不被观察模式的去重拦截
+                url = "https://example.com/news/observe_test"
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="m_obs_orig", sender_id="u1", timestamp=t0, text=url),
+                    index_only=True,
+                )
+                plugin._group_last_roast.clear()
+                cfg.roast.observe_only = True
+                r_obs = await plugin.process_group_message(
+                    _make_group_msg(message_id="m_obs_1", sender_id="u2", timestamp=t0 + 7200, text=url)
+                )
+                assert r_obs is not None
+                self.assertEqual(r_obs["reason"], "observe_only")
+                cfg.roast.observe_only = False
+                r_real = await plugin.process_group_message(
+                    _make_group_msg(message_id="m_obs_2", sender_id="u3", timestamp=t0 + 7300, text=url)
+                )
+                assert r_real is not None
+                self.assertTrue(r_real["triggered"])
+
+                # 2e. 永久去重模拟超 4096 内存淘汰后回查 SQLite -> 仍生效拦截
+                plugin._group_last_roast.clear()
+                plugin._event_last_roast.clear()
+                plugin._event_dedup_evicted = True
+                r_evicted = await plugin.process_group_message(
+                    _make_group_msg(message_id="m_obs_3", sender_id="u4", timestamp=t0 + 7400, text=url)
+                )
+                assert r_evicted is not None
+                self.assertFalse(r_evicted["triggered"])
+                self.assertEqual(r_evicted["reason"], "event_dedup")
+                plugin._event_dedup_evicted = False
+
+                # 2f. respect_zero_frequency=True 且频率接口异常 -> fail-closed 静默不发
+                url2 = "https://example.com/news/freq_err"
+                await plugin.process_group_message(
+                    _make_group_msg(message_id="m_fe_orig", sender_id="u1", timestamp=t0, text=url2),
+                    index_only=True,
+                )
+                plugin._group_last_roast.clear()
+                cfg.scope.respect_zero_frequency = True
+                orig_freq = ctx.frequency.get_adjust
+
+                async def _boom(_cid: str) -> float:
+                    raise TimeoutError("freq timeout")
+
+                ctx.frequency.get_adjust = _boom
+                try:
+                    r_fq = await plugin.process_group_message(
+                        _make_group_msg(message_id="m_fe_2", sender_id="u2", timestamp=t0 + 7200, text=url2)
+                    )
+                    assert r_fq is not None
+                    self.assertFalse(r_fq["triggered"])
+                    self.assertEqual(r_fq["reason"], "zero_frequency")
+                finally:
+                    ctx.frequency.get_adjust = orig_freq
+                    cfg.scope.respect_zero_frequency = False
+            finally:
+                await plugin.on_unload()
+
+            # 3. 常规 Decision 请求脱敏：真实昵称、邮箱、链接均不外泄，但保留作品名与时间信息
+            case_dir = self._tmp / "redact_and_backfill"
+            case_dir.mkdir(parents=True, exist_ok=True)
+            captured: list[dict[str, Any]] = []
+            ctx2 = _FakeNativeCtx(
+                case_dir,
+                embeddings={"星海动画": [1.0, 0.0, 0.0, 0.0]},
+            )
+            cfg2 = MarsDetectorConfig()
+            cfg2.scope.mode = "all"
+            cfg2.roast.planner_first = False
+            cfg2.detection.image_wait_seconds = 0.0
+            dc = _make_mock_decision_client(captured=captured)
+            plugin2 = self._build_plugin(ctx2, cfg=cfg2, decision_client=dc)
+            try:
+                await plugin2.process_group_message(
+                    _make_group_msg(
+                        message_id="m_priv_1",
+                        sender_id="u1",
+                        sender_name="真实昵称张三",
+                        timestamp=t0,
+                        text="星海动画第二季定档2027年4月，联系 foo@bar.com 详情 https://secret.example.org/p1",
+                    ),
+                    index_only=True,
+                )
+                await plugin2.process_group_message(
+                    _make_group_msg(
+                        message_id="m_priv_2",
+                        sender_id="u2",
+                        sender_name="真实昵称李四",
+                        timestamp=t0 + 7200,
+                        text="星海动画第二季定档2027年4月开播了，邮箱 baz@qux.org",
+                    )
+                )
+                self.assertEqual(len(captured), 1)
+                raw_input = captured[0]["body"]["input"]
+                self.assertNotIn("真实昵称张三", raw_input)
+                self.assertNotIn("真实昵称李四", raw_input)
+                self.assertNotIn("foo@bar.com", raw_input)
+                self.assertNotIn("baz@qux.org", raw_input)
+                self.assertNotIn("https://secret.example.org/p1", raw_input)
+                self.assertIn("星海动画", raw_input)
+                self.assertIn("2027年4月", raw_input)
+                parsed_in = json.loads(raw_input)
+                self.assertTrue(parsed_in["current"]["sender"].startswith("user_"))
+                self.assertNotEqual(parsed_in["current"]["sender"], parsed_in["candidates"][0]["sender"])
+
+                # 4. 懒补录：7 条积压图片分两批全部补完（第 1 批 6 条保留标记，第 2 批补完第 7 条并清标记）
+                #    + 带长配文的图片（已有配文向量）同样会登记并补录图内链接与描述！
+                now_ts = time.time()
+                for idx in range(7):
+                    ih = f"{idx + 1:064x}"
+                    ctx2.image_rows[ih] = {
+                        "image_hash": ih,
+                        "vlm_processed": False,
+                        "is_banned": False,
+                        "description": "",
+                    }
+                    # 第 0 条带长配文（>12 字），会立刻生成配文向量，但图尚未识别完成
+                    caption = "官方公开最新动画企划主视觉图详情说明" if idx == 0 else ""
+                    await plugin2.process_group_message(
+                        _make_group_msg(
+                            session_id="s_bf",
+                            message_id=f"m_bf_{idx}",
+                            sender_id="u1",
+                            timestamp=now_ts - 60 + idx,
+                            text=caption,
+                            image_items=[{"hash": ih}],
+                        ),
+                        index_only=True,
+                    )
+                self.assertIn("s_bf", plugin2._sessions_with_pending_images)
+                # 宿主 VLM 全部落库，其中第 0 条图片内含 B 站 BV 链接
+                for idx in range(7):
+                    ih = f"{idx + 1:064x}"
+                    ctx2.image_rows[ih]["vlm_processed"] = True
+                    ctx2.image_rows[ih]["description"] = (
+                        "【截图】新番PV公开 https://www.bilibili.com/video/BV1ab411c7mD"
+                        if idx == 0
+                        else f"【截图】第{idx}条动画官宣定档明年四月开播详情"
+                    )
+                batch1 = await plugin2.backfill_pending_images("s_bf", now_ts=now_ts)
+                self.assertEqual(batch1, 6)
+                self.assertIn("s_bf", plugin2._sessions_with_pending_images)
+                batch2 = await plugin2.backfill_pending_images("s_bf", now_ts=now_ts)
+                self.assertEqual(batch2, 1)
+                self.assertNotIn("s_bf", plugin2._sessions_with_pending_images)
+                # 验证带长配文的第 0 条已补录图内 BV 链接进 mars_url_index！
+                url_hit = plugin2._ensure_store().find_by_urls(
+                    "s_bf",
+                    ["bili:BV1ab411c7mD"],
+                    min_ts=0.0,
+                    max_ts=now_ts + 100.0,
+                )
+                assert url_hit is not None
+                self.assertEqual(url_hit[0].message_id, "m_bf_0")
+            finally:
+                await plugin2.on_unload()
+
+        asyncio.run(_run())
+
+    def test_webui_config_schema_fully_localized(self) -> None:
+        """验证 MaiBot 1.5 WebUI 配置面板所有分组与字段均具备中文标题、内联说明与枚举下拉文案。"""
+        schema = MarsDetectorPlugin.build_config_schema()
+        sections = schema["sections"]
+        self.assertEqual(sections["plugin"]["title"], "基础开关")
+        self.assertEqual(sections["scope"]["title"], "生效范围")
+        self.assertEqual(sections["detection"]["title"], "检测与召回")
+        self.assertEqual(sections["decision"]["title"], "Decision 精判")
+        self.assertEqual(sections["roast"]["title"], "人设吐槽与防扰民")
+
+        for sec_name, sec in sections.items():
+            for fname, fmeta in sec["fields"].items():
+                self.assertEqual(fmeta.get("x-description-display"), "inline", f"{sec_name}.{fname}")
+                self.assertNotEqual(fmeta.get("label"), fname, f"{sec_name}.{fname} 缺少中文标题")
+                self.assertTrue(str(fmeta.get("label") or "").strip(), f"{sec_name}.{fname} 标题为空")
+
+        self.assertTrue(sections["plugin"]["fields"]["config_version"]["hidden"])
+        for sec_name, fname in (("scope", "mode"), ("decision", "provider")):
+            meta = sections[sec_name]["fields"][fname]
+            self.assertEqual(meta["ui_type"], "select")
+            self.assertTrue(meta["choices"])
+            self.assertTrue(meta["x-option-labels"])
 
 if __name__ == "__main__":
     unittest.main()

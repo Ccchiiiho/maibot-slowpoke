@@ -146,6 +146,7 @@ class MarsStore:
                 protection_only INTEGER NOT NULL DEFAULT 0,
                 forward_fp TEXT NOT NULL DEFAULT '',
                 forward_nodes_json TEXT NOT NULL DEFAULT '[]',
+                images_pending INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(session_id, message_id)
             );
             CREATE INDEX IF NOT EXISTS idx_mars_entries_session_ts
@@ -198,6 +199,8 @@ class MarsStore:
             conn.execute("ALTER TABLE mars_entries ADD COLUMN forward_fp TEXT NOT NULL DEFAULT ''")
         if "forward_nodes_json" not in cols:
             conn.execute("ALTER TABLE mars_entries ADD COLUMN forward_nodes_json TEXT NOT NULL DEFAULT '[]'")
+        if "images_pending" not in cols:
+            conn.execute("ALTER TABLE mars_entries ADD COLUMN images_pending INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_mars_entries_forward_fp ON mars_entries (session_id, forward_fp, timestamp)"
         )
@@ -232,6 +235,7 @@ class MarsStore:
         embedding_dim: int = 0,
         forward_fp: str = "",
         forward_nodes: Sequence[str] = (),
+        images_pending: bool = False,
     ) -> int:
         clean_urls = list(dict.fromkeys(str(u) for u in urls if u))
         clean_hashes = list(dict.fromkeys(str(h).lower() for h in image_hashes if h))
@@ -249,8 +253,8 @@ class MarsStore:
                         session_id, message_id, sender_id, sender_name, timestamp,
                         summary_text, urls_json, image_hashes_json, image_phashes_json,
                         image_categories_json, embedding, embedding_dim,
-                        forward_fp, forward_nodes_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        forward_fp, forward_nodes_json, images_pending
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, message_id) DO UPDATE SET
                         sender_id = excluded.sender_id,
                         sender_name = excluded.sender_name,
@@ -263,7 +267,8 @@ class MarsStore:
                         embedding = COALESCE(excluded.embedding, mars_entries.embedding),
                         embedding_dim = CASE WHEN excluded.embedding IS NOT NULL THEN excluded.embedding_dim ELSE mars_entries.embedding_dim END,
                         forward_fp = CASE WHEN excluded.forward_fp != '' THEN excluded.forward_fp ELSE mars_entries.forward_fp END,
-                        forward_nodes_json = CASE WHEN excluded.forward_nodes_json != '[]' THEN excluded.forward_nodes_json ELSE mars_entries.forward_nodes_json END
+                        forward_nodes_json = CASE WHEN excluded.forward_nodes_json != '[]' THEN excluded.forward_nodes_json ELSE mars_entries.forward_nodes_json END,
+                        images_pending = excluded.images_pending
                     """,
                     (
                         session_id,
@@ -280,6 +285,7 @@ class MarsStore:
                         int(embedding_dim) if embedding_blob else 0,
                         clean_forward_fp,
                         json.dumps(clean_forward_nodes, ensure_ascii=False),
+                        1 if images_pending else 0,
                     ),
                 )
                 row = conn.execute(
@@ -374,8 +380,9 @@ class MarsStore:
         exclude_message_id: str = "",
         same_sender_id: str = "",
         same_sender_cutoff_ts: float = 0.0,
+        require_all: bool = False,
     ) -> Optional[tuple[MarsEntry, str]]:
-        clean = [str(h).lower() for h in image_hashes if h]
+        clean = list(dict.fromkeys(str(h).lower() for h in image_hashes if h))
         if not session_id or not clean or max_ts < min_ts:
             return None
         placeholders = ",".join("?" for _ in clean)
@@ -386,32 +393,63 @@ class MarsStore:
             sender_params = (same_sender_id, float(same_sender_cutoff_ts))
         with self._lock:
             conn = self._ensure_conn()
-            row = conn.execute(
-                f"""
-                SELECT e.*, h.image_hash AS matched_hash
-                FROM mars_hash_index h
-                JOIN mars_entries e ON e.id = h.entry_id
-                WHERE h.session_id = ?
-                  AND e.session_id = ?
-                  AND e.protection_only = 0
-                  AND h.image_hash IN ({placeholders})
-                  AND h.timestamp >= ?
-                  AND h.timestamp <= ?
-                  AND e.message_id != ?
-                  {sender_clause}
-                ORDER BY h.timestamp ASC
-                LIMIT 1
-                """,
-                (
-                    session_id,
-                    session_id,
-                    *clean,
-                    float(min_ts),
-                    float(max_ts),
-                    exclude_message_id,
-                    *sender_params,
-                ),
-            ).fetchone()
+            if require_all and len(clean) > 1:
+                row = conn.execute(
+                    f"""
+                    SELECT e.*, MIN(h.image_hash) AS matched_hash
+                    FROM mars_hash_index h
+                    JOIN mars_entries e ON e.id = h.entry_id
+                    WHERE h.session_id = ?
+                      AND e.session_id = ?
+                      AND e.protection_only = 0
+                      AND h.image_hash IN ({placeholders})
+                      AND h.timestamp >= ?
+                      AND h.timestamp <= ?
+                      AND e.message_id != ?
+                      {sender_clause}
+                    GROUP BY e.id
+                    HAVING COUNT(DISTINCT h.image_hash) = ?
+                    ORDER BY MIN(h.timestamp) ASC
+                    LIMIT 1
+                    """,
+                    (
+                        session_id,
+                        session_id,
+                        *clean,
+                        float(min_ts),
+                        float(max_ts),
+                        exclude_message_id,
+                        *sender_params,
+                        len(clean),
+                    ),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"""
+                    SELECT e.*, h.image_hash AS matched_hash
+                    FROM mars_hash_index h
+                    JOIN mars_entries e ON e.id = h.entry_id
+                    WHERE h.session_id = ?
+                      AND e.session_id = ?
+                      AND e.protection_only = 0
+                      AND h.image_hash IN ({placeholders})
+                      AND h.timestamp >= ?
+                      AND h.timestamp <= ?
+                      AND e.message_id != ?
+                      {sender_clause}
+                    ORDER BY h.timestamp ASC
+                    LIMIT 1
+                    """,
+                    (
+                        session_id,
+                        session_id,
+                        *clean,
+                        float(min_ts),
+                        float(max_ts),
+                        exclude_message_id,
+                        *sender_params,
+                    ),
+                ).fetchone()
         if row is None:
             return None
         return _row_to_entry(row), str(row["matched_hash"])
@@ -778,24 +816,34 @@ class MarsStore:
         *,
         min_ts: float,
         limit: int = 8,
+        exclude_entry_ids: Sequence[int] = (),
     ) -> list[MarsEntry]:
         if not session_id or limit <= 0:
             return []
+        clean_exclude = [int(eid) for eid in exclude_entry_ids if int(eid) > 0][:500]
+        exclude_clause = ""
+        params: list[Any] = [session_id, float(min_ts)]
+        if clean_exclude:
+            placeholders = ",".join("?" for _ in clean_exclude)
+            exclude_clause = f"AND id NOT IN ({placeholders})"
+            params.extend(clean_exclude)
+        params.append(int(limit))
         with self._lock:
             conn = self._ensure_conn()
             rows = conn.execute(
-                """
+                f"""
                 SELECT *
                 FROM mars_entries
                 WHERE session_id = ?
                   AND protection_only = 0
                   AND timestamp >= ?
                   AND image_hashes_json != '[]'
-                  AND embedding IS NULL
+                  AND (images_pending = 1 OR embedding IS NULL)
+                  {exclude_clause}
                 ORDER BY timestamp DESC
                 LIMIT ?
                 """,
-                (session_id, float(min_ts), int(limit)),
+                params,
             ).fetchall()
         return [_row_to_entry(r) for r in rows]
 
@@ -810,6 +858,7 @@ class MarsStore:
         image_categories: Sequence[str] = (),
         embedding_blob: bytes | None = None,
         embedding_dim: int = 0,
+        images_pending: Optional[bool] = None,
     ) -> bool:
         clean_urls = list(dict.fromkeys(str(u) for u in urls if u))
         clean_cats = [str(c) for c in image_categories if c]
@@ -817,12 +866,13 @@ class MarsStore:
             conn = self._ensure_conn()
             try:
                 existing = conn.execute(
-                    "SELECT urls_json, image_categories_json, protection_only FROM mars_entries WHERE id = ? AND session_id = ?",
+                    "SELECT urls_json, image_categories_json, protection_only, images_pending FROM mars_entries WHERE id = ? AND session_id = ?",
                     (int(entry_id), session_id),
                 ).fetchone()
                 if existing is None:
                     return False
                 is_prot_only = bool(int(existing["protection_only"] or 0))
+                next_pending = int(existing["images_pending"] or 0) if images_pending is None else (1 if images_pending else 0)
                 merged_urls = list(dict.fromkeys([*_decode_str_tuple(existing["urls_json"]), *clean_urls]))
                 merged_cats = clean_cats or list(_decode_str_tuple(existing["image_categories_json"]))
                 conn.execute(
@@ -832,7 +882,8 @@ class MarsStore:
                         urls_json = ?,
                         image_categories_json = ?,
                         embedding = COALESCE(?, embedding),
-                        embedding_dim = CASE WHEN ? IS NOT NULL THEN ? ELSE embedding_dim END
+                        embedding_dim = CASE WHEN ? IS NOT NULL THEN ? ELSE embedding_dim END,
+                        images_pending = ?
                     WHERE id = ? AND session_id = ?
                     """,
                     (
@@ -843,6 +894,7 @@ class MarsStore:
                         embedding_blob,
                         embedding_blob,
                         int(embedding_dim) if embedding_blob else 0,
+                        next_pending,
                         int(entry_id),
                         session_id,
                     ),
@@ -858,6 +910,19 @@ class MarsStore:
                         )
                 conn.commit()
                 return True
+            except Exception:
+                conn.rollback()
+                raise
+
+    def clear_images_pending(self, entry_id: int, session_id: str) -> None:
+        with self._lock:
+            conn = self._ensure_conn()
+            try:
+                conn.execute(
+                    "UPDATE mars_entries SET images_pending = 0 WHERE id = ? AND session_id = ?",
+                    (int(entry_id), session_id),
+                )
+                conn.commit()
             except Exception:
                 conn.rollback()
                 raise
@@ -991,6 +1056,19 @@ class MarsStore:
                 (max(1, int(limit)),),
             ).fetchall()
         return [(str(r["session_id"]), int(r["entry_id"]), float(r["roasted_at"])) for r in rows]
+
+    def get_roasted_event_ts(self, session_id: str, entry_id: int) -> float:
+        sid = str(session_id or "").strip()
+        eid = int(entry_id or 0)
+        if not sid or eid <= 0:
+            return 0.0
+        with self._lock:
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT roasted_at FROM mars_roasted_events WHERE session_id = ? AND entry_id = ?",
+                (sid, eid),
+            ).fetchone()
+        return float(row["roasted_at"]) if row is not None else 0.0
 
     def record_roasted_event(self, session_id: str, entry_id: int, roasted_at: float) -> None:
         sid = str(session_id or "").strip()

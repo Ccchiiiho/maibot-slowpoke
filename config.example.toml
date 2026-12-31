@@ -54,7 +54,7 @@ api_base = ""
 api_key = ""
 model = "gemini-decision-2"
 proxy_url = "inherit"
-timeout_ms = 3500
+timeout_ms = 6000
 min_confidence = 0.80
 verify_deterministic_hits = false
 

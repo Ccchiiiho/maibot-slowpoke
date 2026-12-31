@@ -40,7 +40,7 @@ except ImportError:
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder
 
 from . import native_memory
-from .config import MarsDetectorConfig
+from .config import MarsDetectorConfig, localize_config_schema
 from .decision_client import (
     MarsDecisionClient,
     classify_forward_shitpost,
@@ -292,6 +292,11 @@ class MarsDetectorPlugin(MaiBotPlugin):
 
     config_model = MarsDetectorConfig
 
+    @classmethod
+    def build_config_schema(cls, **kwargs: Any) -> dict[str, Any]:
+        schema = super().build_config_schema(**kwargs)
+        return localize_config_schema(schema)
+
     def __init__(self) -> None:
         super().__init__()
         self._fallback_cfg = MarsDetectorConfig()
@@ -313,7 +318,9 @@ class MarsDetectorPlugin(MaiBotPlugin):
         self._group_last_roast: dict[str, float] = {}
         self._group_last_verification: dict[str, float] = {}
         self._event_last_roast: OrderedDict[tuple[str, int], float] = OrderedDict()
+        self._observe_event_last_roast: OrderedDict[tuple[str, int], float] = OrderedDict()
         self._event_dedup_loaded: bool = False
+        self._event_dedup_evicted: bool = False
         self._sender_recent_texts: OrderedDict[tuple[str, str], list[_SenderTextRecord]] = OrderedDict()
         self._pending_holds: dict[tuple[str, str], list[_PendingHold]] = {}
         self._session_insert_counts: dict[str, int] = {}
@@ -823,8 +830,49 @@ class MarsDetectorPlugin(MaiBotPlugin):
         need_image_wait = False
         immediate_shitpost = False
         shitpost_prob = 0.0
+        shitpost_checked = False
+        shitpost_result_is_sp = False
         forward_fp = forward_digest.fingerprint if forward_digest is not None else ""
         forward_nodes = forward_digest.node_hashes if forward_digest is not None else ()
+        min_age_sec = float(dcfg.min_age_minutes) * 60.0
+        can_check_forward_shitpost = bool(
+            forward_digest is not None
+            and not index_only
+            and dcfg.enable_forward_shitpost_check
+            and self.cfg.decision.enabled
+            and self._decision_client is not None
+        )
+
+        async def _check_forward_shitpost_once(matched_entry: Optional[MarsEntry] = None, *, is_overlap: bool = False) -> tuple[bool, float]:
+            nonlocal shitpost_checked, shitpost_result_is_sp, shitpost_prob
+            if shitpost_checked:
+                return shitpost_result_is_sp, shitpost_prob
+            shitpost_checked = True
+            if not can_check_forward_shitpost or forward_digest is None or self._decision_client is None:
+                return False, 0.0
+            shitpost_input = forward_digest.analysis_text
+            if forward_digest.image_hashes:
+                shitpost_input = await self._enrich_forward_text_with_cached_images(
+                    shitpost_input,
+                    forward_digest.image_hashes,
+                )
+            if (
+                is_overlap
+                and matched_entry is not None
+                and matched_entry.summary_text
+                and len(matched_entry.summary_text) > len(shitpost_input)
+            ):
+                shitpost_input = f"{shitpost_input}\n[历史对应完整转发摘要]\n{matched_entry.summary_text}"[:1400]
+            sp = await classify_forward_shitpost(
+                self._decision_client,
+                shitpost_input,
+                logger=self._logger(),
+            )
+            if sp is not None and sp.is_shitpost(float(self.cfg.decision.min_confidence)):
+                shitpost_result_is_sp = True
+                shitpost_prob = sp.shitpost_probability
+            return shitpost_result_is_sp, shitpost_prob
+
         prev_urls: set[str] = set()
         prev_hashes: set[str] = set()
         prev_phashes: list[str] = []
@@ -867,44 +915,18 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 if fwd_hit is not None:
                     entry, fwd_kind, overlap = fwd_hit
                     elapsed_fwd = max(0.0, msg_ts - entry.timestamp)
-                    min_age_sec = float(dcfg.min_age_minutes) * 60.0
-                    shitpost_confirmed = False
-                    if (
-                        not index_only
-                        and dcfg.enable_forward_shitpost_check
-                        and self.cfg.decision.enabled
-                        and self._decision_client is not None
-                    ):
-                        shitpost_input = forward_digest.analysis_text
-                        if forward_digest.image_hashes:
-                            shitpost_input = await self._enrich_forward_text_with_cached_images(
-                                shitpost_input,
-                                forward_digest.image_hashes,
-                            )
-                        if (
-                            fwd_kind == "forward_overlap"
-                            and entry.summary_text
-                            and len(entry.summary_text) > len(shitpost_input)
-                        ):
-                            shitpost_input = f"{shitpost_input}\n[历史对应完整转发摘要]\n{entry.summary_text}"[:1400]
-                        sp = await classify_forward_shitpost(
-                            self._decision_client,
-                            shitpost_input,
-                            logger=self._logger(),
+                    is_sp, sp_prob = await _check_forward_shitpost_once(entry, is_overlap=(fwd_kind == "forward_overlap"))
+                    if is_sp:
+                        immediate_shitpost = True
+                        self._stats["l0_forward_hits"] += 1
+                        self._stats["forward_shitpost_hits"] += 1
+                        deterministic_hit = _Candidate(
+                            entry=entry,
+                            match_kind="forward_shitpost",
+                            score_desc=f"同一合并聊天记录重复搬屎(重合度={overlap:.2f}, 搬屎概率={sp_prob:.2f})",
+                            deterministic=True,
                         )
-                        if sp is not None and sp.is_shitpost(float(self.cfg.decision.min_confidence)):
-                            shitpost_confirmed = True
-                            immediate_shitpost = True
-                            shitpost_prob = sp.shitpost_probability
-                            self._stats["l0_forward_hits"] += 1
-                            self._stats["forward_shitpost_hits"] += 1
-                            deterministic_hit = _Candidate(
-                                entry=entry,
-                                match_kind="forward_shitpost",
-                                score_desc=f"同一合并聊天记录重复搬屎(重合度={overlap:.2f}, 搬屎概率={sp.shitpost_probability:.2f})",
-                                deterministic=True,
-                            )
-                    if not shitpost_confirmed and elapsed_fwd >= min_age_sec:
+                    elif elapsed_fwd >= min_age_sec:
                         self._stats["l0_forward_hits"] += 1
                         deterministic_hit = _Candidate(
                             entry=entry,
@@ -913,48 +935,121 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             deterministic=True,
                         )
 
-            if deterministic_hit is None and max_ts >= min_ts:
+            l0_max_ts = msg_ts if (can_check_forward_shitpost and not shitpost_checked) else max_ts
+            if deterministic_hit is None and l0_max_ts >= min_ts:
                 if urls and dcfg.enable_url_match:
                     hit = await asyncio.to_thread(
                         store.find_by_urls,
                         session_id,
                         urls,
                         min_ts=min_ts,
-                        max_ts=max_ts,
+                        max_ts=l0_max_ts,
                         exclude_message_id=message_id,
                         same_sender_id=sender_id,
                         same_sender_cutoff_ts=same_sender_cutoff_ts,
                     )
                     if hit is not None:
                         entry, matched_url = hit
-                        self._stats["l0_url_hits"] += 1
-                        deterministic_hit = _Candidate(
-                            entry=entry,
-                            match_kind="url",
-                            score_desc=f"同一归一化链接({matched_url[:60]})",
-                            deterministic=True,
-                        )
+                        elapsed_u = max(0.0, msg_ts - entry.timestamp)
+                        if can_check_forward_shitpost:
+                            is_sp, sp_prob = await _check_forward_shitpost_once(entry)
+                            if is_sp:
+                                immediate_shitpost = True
+                                self._stats["l0_url_hits"] += 1
+                                self._stats["forward_shitpost_hits"] += 1
+                                deterministic_hit = _Candidate(
+                                    entry=entry,
+                                    match_kind="forward_shitpost",
+                                    score_desc=f"合并转发命中旧链接且判定为搬屎({matched_url[:50]}, 搬屎概率={sp_prob:.2f})",
+                                    deterministic=True,
+                                )
+                            elif elapsed_u >= min_age_sec:
+                                self._stats["l0_url_hits"] += 1
+                                deterministic_hit = _Candidate(
+                                    entry=entry,
+                                    match_kind="url",
+                                    score_desc=f"同一归一化链接({matched_url[:60]})",
+                                    deterministic=True,
+                                )
+                        elif elapsed_u >= min_age_sec:
+                            self._stats["l0_url_hits"] += 1
+                            deterministic_hit = _Candidate(
+                                entry=entry,
+                                match_kind="url",
+                                score_desc=f"同一归一化链接({matched_url[:60]})",
+                                deterministic=True,
+                            )
 
-                if deterministic_hit is None and image_hashes and dcfg.enable_exact_hash_match:
-                    hit = await asyncio.to_thread(
-                        store.find_by_image_hashes,
-                        session_id,
-                        image_hashes,
-                        min_ts=min_ts,
-                        max_ts=max_ts,
-                        exclude_message_id=message_id,
-                        same_sender_id=sender_id,
-                        same_sender_cutoff_ts=same_sender_cutoff_ts,
-                    )
-                    if hit is not None:
-                        entry, _ = hit
-                        self._stats["l0_hash_hits"] += 1
-                        deterministic_hit = _Candidate(
-                            entry=entry,
-                            match_kind="image_hash",
-                            score_desc="同群完全相同原图(SHA-256一致)",
-                            deterministic=True,
+                if deterministic_hit is None and dcfg.enable_exact_hash_match:
+                    if forward_digest is not None and forward_digest.image_hashes:
+                        fwd_img_hit = await asyncio.to_thread(
+                            store.find_by_image_hashes,
+                            session_id,
+                            forward_digest.image_hashes,
+                            min_ts=min_ts,
+                            max_ts=l0_max_ts,
+                            exclude_message_id=message_id,
+                            same_sender_id=sender_id,
+                            same_sender_cutoff_ts=same_sender_cutoff_ts,
+                            require_all=False,
                         )
+                        if fwd_img_hit is not None:
+                            entry, _ = fwd_img_hit
+                            elapsed_h = max(0.0, msg_ts - entry.timestamp)
+                            if can_check_forward_shitpost:
+                                is_sp, sp_prob = await _check_forward_shitpost_once(entry)
+                                if is_sp:
+                                    immediate_shitpost = True
+                                    self._stats["l0_hash_hits"] += 1
+                                    self._stats["forward_shitpost_hits"] += 1
+                                    deterministic_hit = _Candidate(
+                                        entry=entry,
+                                        match_kind="forward_shitpost",
+                                        score_desc=f"合并转发命中群内旧原图且判定为搬屎(搬屎概率={sp_prob:.2f})",
+                                        deterministic=True,
+                                    )
+                                elif elapsed_h >= min_age_sec:
+                                    self._stats["l0_hash_hits"] += 1
+                                    deterministic_hit = _Candidate(
+                                        entry=entry,
+                                        match_kind="image_hash",
+                                        score_desc="同群完全相同原图(SHA-256一致)",
+                                        deterministic=True,
+                                    )
+                            elif elapsed_h >= min_age_sec:
+                                self._stats["l0_hash_hits"] += 1
+                                deterministic_hit = _Candidate(
+                                    entry=entry,
+                                    match_kind="image_hash",
+                                    score_desc="同群完全相同原图(SHA-256一致)",
+                                    deterministic=True,
+                                )
+
+                    # 普通多图消息要求全部图片都能匹配到同一条历史消息（与 dHash 整组规则一致），防止旧图+新图误报
+                    can_match_direct_hashes = bool(
+                        image_hashes and (image_count <= 1 or len(image_hashes) == image_count)
+                    )
+                    if deterministic_hit is None and can_match_direct_hashes and max_ts >= min_ts:
+                        hit = await asyncio.to_thread(
+                            store.find_by_image_hashes,
+                            session_id,
+                            image_hashes,
+                            min_ts=min_ts,
+                            max_ts=max_ts,
+                            exclude_message_id=message_id,
+                            same_sender_id=sender_id,
+                            same_sender_cutoff_ts=same_sender_cutoff_ts,
+                            require_all=(image_count > 1),
+                        )
+                        if hit is not None:
+                            entry, _ = hit
+                            self._stats["l0_hash_hits"] += 1
+                            deterministic_hit = _Candidate(
+                                entry=entry,
+                                match_kind="image_hash",
+                                score_desc="同群完全相同原图(SHA-256一致)",
+                                deterministic=True,
+                            )
 
                 if deterministic_hit is None and len(image_phashes) == image_count > 0 and dcfg.enable_phash_match:
                     max_dist = max(int(dcfg.phash_strict_distance), int(dcfg.phash_review_distance))
@@ -1016,6 +1111,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                     image_hashes=image_hashes,
                     image_phashes=image_phashes,
                     image_categories=image_categories,
+                    images_pending=True,
                 )
 
         # 2.5 释放主工作槽位，在独立等待池异步等待宿主 VLM 落库，避免慢图阻塞纯文本/L0 消息
@@ -1063,16 +1159,20 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             )
 
                     new_hashes = [h for h in image_hashes if h not in prev_hashes]
-                    if deterministic_hit is None and new_hashes and dcfg.enable_exact_hash_match:
+                    can_recheck_hashes = bool(
+                        new_hashes and (image_count <= 1 or len(image_hashes) == image_count)
+                    )
+                    if deterministic_hit is None and can_recheck_hashes and dcfg.enable_exact_hash_match:
                         hit = await asyncio.to_thread(
                             store.find_by_image_hashes,
                             session_id,
-                            new_hashes,
+                            image_hashes if image_count > 1 else new_hashes,
                             min_ts=min_ts,
                             max_ts=max_ts,
                             exclude_message_id=message_id,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
+                            require_all=(image_count > 1),
                         )
                         if hit is not None:
                             entry, _ = hit
@@ -1150,7 +1250,8 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 if vec:
                     embedding_blob = pack_vector(vec)
                     embedding_dim = len(vec)
-                    if max_ts >= min_ts:
+                    vec_max_ts = msg_ts if (can_check_forward_shitpost and not shitpost_checked) else max_ts
+                    if vec_max_ts >= min_ts:
                         base_threshold = float(dcfg.vector_threshold)
                         cross_threshold = min(base_threshold, float(dcfg.cross_lang_vector_threshold))
                         query_is_announcement = has_announcement_keyword(
@@ -1168,7 +1269,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             threshold=scan_threshold,
                             top_k=scan_top_k,
                             min_ts=min_ts,
-                            max_ts=max_ts,
+                            max_ts=vec_max_ts,
                             exclude_message_id=message_id,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
@@ -1205,6 +1306,10 @@ class MarsDetectorPlugin(MaiBotPlugin):
                                     )
 
             # 4. 写入本地群索引（先查后存，避免匹配自身）
+            has_pending_vlm = bool(
+                has_images
+                and any(not item.description and not item.is_refused and not item.is_banned for item in image_digests)
+            )
             await asyncio.to_thread(
                 store.upsert_entry,
                 session_id=session_id,
@@ -1221,14 +1326,11 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 embedding_dim=embedding_dim,
                 forward_fp=forward_fp,
                 forward_nodes=forward_nodes,
+                images_pending=has_pending_vlm,
             )
             self._stats["indexed"] += 1
-            # 若存在仍未完成 VLM 的图片（如短等待超窗或 image_wait_seconds=0），登记该群等待后续懒补录
-            if (
-                has_images
-                and embedding_blob is None
-                and any(not item.description and not item.is_refused for item in image_digests)
-            ):
+            # 若存在仍未完成 VLM 的图片（即便配文已先产出向量），登记该群等待后续懒补录
+            if has_pending_vlm:
                 self._mark_session_pending_images(session_id)
             await self._maybe_prune_session(session_id, msg_ts)
 
@@ -1278,16 +1380,13 @@ class MarsDetectorPlugin(MaiBotPlugin):
                     confirmed = deterministic_hit
                     decision_label = "forward_shitpost"
                     decision_prob = shitpost_prob
-                else:
-                    need_intent_decision = (
-                        is_media_or_link
-                        and bool(sender_commentary or existing_followups)
-                        and self.cfg.decision.enabled
-                        and self._decision_client is not None
-                    )
-                    if (
-                        self.cfg.decision.verify_deterministic_hits or need_intent_decision
-                    ) and self._decision_client is not None:
+                elif self.cfg.decision.verify_deterministic_hits:
+                    # 强制精判开启时严格 fail-closed：客户端不可用绝不绕过直接出警
+                    if not self.cfg.decision.enabled or self._decision_client is None:
+                        confirmed = None
+                        decision_label = "no_client"
+                        decision_prob = 0.0
+                    else:
                         confirmed, decision_label, decision_prob = await self._verify_with_decision(
                             current_sender=sender_name,
                             current_summary=summary_text,
@@ -1298,7 +1397,25 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             followup_texts=existing_followups,
                         )
                         already_verified_followups = tuple(existing_followups)
-                        if confirmed is None and need_intent_decision and not self.cfg.decision.verify_deterministic_hits:
+                else:
+                    need_intent_decision = (
+                        is_media_or_link
+                        and bool(sender_commentary or existing_followups)
+                        and self.cfg.decision.enabled
+                        and self._decision_client is not None
+                    )
+                    if need_intent_decision and self._decision_client is not None:
+                        confirmed, decision_label, decision_prob = await self._verify_with_decision(
+                            current_sender=sender_name,
+                            current_summary=summary_text,
+                            current_image_hashes=image_hashes,
+                            msg_ts=msg_ts,
+                            candidates=[deterministic_hit],
+                            sender_text=sender_commentary,
+                            followup_texts=existing_followups,
+                        )
+                        already_verified_followups = tuple(existing_followups)
+                        if confirmed is None:
                             self._stats["skipped_intent"] += 1
                             return {
                                 "triggered": False,
@@ -1322,6 +1439,24 @@ class MarsDetectorPlugin(MaiBotPlugin):
                     )
                     already_verified_followups = tuple(existing_followups)
 
+            # 首次合并转发经 L1/L2 命中群内既有事实时，同样过一次搬屎判定：确认搬屎则立刻出警，非搬屎则仍须满 min_age_minutes
+            if confirmed is not None and not immediate_shitpost and forward_digest is not None:
+                elapsed_conf = max(0.0, msg_ts - confirmed.entry.timestamp)
+                is_sp, sp_prob = await _check_forward_shitpost_once(confirmed.entry)
+                if is_sp:
+                    immediate_shitpost = True
+                    self._stats["forward_shitpost_hits"] += 1
+                    confirmed = _Candidate(
+                        entry=confirmed.entry,
+                        match_kind="forward_shitpost",
+                        score_desc=f"合并转发命中群内既有事实且判定为搬屎({confirmed.score_desc}, 搬屎概率={sp_prob:.2f})",
+                        deterministic=confirmed.deterministic,
+                    )
+                    decision_label = "forward_shitpost"
+                    decision_prob = sp_prob
+                elif elapsed_conf < min_age_sec:
+                    confirmed = None
+
         if confirmed is None:
             return None
 
@@ -1329,7 +1464,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
         dedup_key = (session_id, confirmed.entry.entry_id)
         if dedup_key in self._active_events:
             return {"triggered": False, "reason": "event_pending", "match_kind": confirmed.match_kind}
-        if self._is_event_deduped(dedup_key, time.time()):
+        if await self._is_event_deduped_async(dedup_key, time.time(), observe_only=bool(self.cfg.roast.observe_only)):
             self._stats["skipped_cooldown"] += 1
             return {"triggered": False, "reason": "event_dedup", "match_kind": confirmed.match_kind}
 
@@ -1413,11 +1548,11 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 self._stats["skipped_cooldown"] += 1
                 return {"triggered": False, "reason": "group_cooldown", "match_kind": confirmed.match_kind}
 
-            if self._is_event_deduped(dedup_key, now_wall):
+            if await self._is_event_deduped_async(dedup_key, now_wall, observe_only=bool(rcfg.observe_only)):
                 self._stats["skipped_cooldown"] += 1
                 return {"triggered": False, "reason": "event_dedup", "match_kind": confirmed.match_kind}
 
-            if self.cfg.scope.respect_zero_frequency and await self._is_frequency_zero(session_id):
+            if self.cfg.scope.respect_zero_frequency and await self._is_frequency_zero(session_id) is not False:
                 self._stats["skipped_quiet"] += 1
                 return {"triggered": False, "reason": "zero_frequency", "match_kind": confirmed.match_kind}
 
@@ -1442,7 +1577,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
 
             if rcfg.observe_only:
                 self._stats["observed_only"] += 1
-                await self._record_event_dedup_async(dedup_key, now_wall, persist=False)
+                await self._record_event_dedup_async(dedup_key, now_wall, persist=False, observe_only=True)
                 self._log_info(
                     "[仅观察] 火星命中 session=%s kind=%s label=%s prob=%.2f elapsed=%s",
                     session_id[:16],
@@ -1465,7 +1600,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 origin = origin_summary.strip().rstrip("。") or "相同图片或链接"
                 who = confirmed.entry.sender_name or "群友"
                 extra_charge = (
-                    "且对方是在往群里重复搬屎（转发了群里已经搬过的同一条逆天/节奏聊天记录），回复时可顺嘴点破重复搬屎。"
+                    "且对方是在用合并聊天记录往群里搬屎（转发逆天/节奏/抽象乐子聊天记录），回复时可顺嘴点破对方在搬屎。"
                     if confirmed.match_kind == "forward_shitpost"
                     else ""
                 )
@@ -1496,7 +1631,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
 
             if not self.cfg.plugin.enabled or not self._is_group_enabled(group_id) or self.cfg.roast.observe_only:
                 return None
-            if self.cfg.scope.respect_zero_frequency and await self._is_frequency_zero(session_id):
+            if self.cfg.scope.respect_zero_frequency and await self._is_frequency_zero(session_id) is not False:
                 return {"triggered": False, "reason": "zero_frequency"}
             if turn:
                 if turn.phase not in {"sent", "fallback"} and turn.changed.is_set():
@@ -2057,17 +2192,20 @@ class MarsDetectorPlugin(MaiBotPlugin):
         if self._event_dedup_loaded:
             return
         store = self._ensure_store()
-        rows = await asyncio.to_thread(store.load_roasted_events, _MAX_EVENT_DEDUP_CACHE)
+        rows = await asyncio.to_thread(store.load_roasted_events, _MAX_EVENT_DEDUP_CACHE + 1)
         self._event_dedup_loaded = True
+        if len(rows) > _MAX_EVENT_DEDUP_CACHE:
+            self._event_dedup_evicted = True
+            rows = rows[-_MAX_EVENT_DEDUP_CACHE:]
         for sid, eid, ts in rows:
             key = (sid, eid)
             if key not in self._event_last_roast:
                 self._event_last_roast[key] = ts
         while len(self._event_last_roast) > _MAX_EVENT_DEDUP_CACHE:
             self._event_last_roast.popitem(last=False)
+            self._event_dedup_evicted = True
 
-    def _is_event_deduped(self, key: tuple[str, int], now_wall: float) -> bool:
-        last_event = self._event_last_roast.get(key, 0.0)
+    def _matches_event_dedup_window(self, last_event: float, now_wall: float) -> bool:
         if last_event <= 0.0:
             return False
         dedup_sec = int(self.cfg.roast.event_dedup_seconds)
@@ -2075,11 +2213,35 @@ class MarsDetectorPlugin(MaiBotPlugin):
             return True
         return (now_wall - last_event) < float(dedup_sec)
 
-    def _record_event_dedup(self, key: tuple[str, int], now_wall: float) -> None:
-        self._event_last_roast[key] = now_wall
-        self._event_last_roast.move_to_end(key)
-        while len(self._event_last_roast) > _MAX_EVENT_DEDUP_CACHE:
-            self._event_last_roast.popitem(last=False)
+    def _is_event_deduped(self, key: tuple[str, int], now_wall: float, *, observe_only: bool = False) -> bool:
+        cache = self._observe_event_last_roast if observe_only else self._event_last_roast
+        return self._matches_event_dedup_window(cache.get(key, 0.0), now_wall)
+
+    async def _is_event_deduped_async(
+        self,
+        key: tuple[str, int],
+        now_wall: float,
+        *,
+        observe_only: bool = False,
+    ) -> bool:
+        if observe_only:
+            return self._is_event_deduped(key, now_wall, observe_only=True)
+        last_event = self._event_last_roast.get(key, 0.0)
+        if last_event > 0.0:
+            return self._matches_event_dedup_window(last_event, now_wall)
+        if not self._event_dedup_evicted:
+            return False
+        db_ts = await asyncio.to_thread(self._ensure_store().get_roasted_event_ts, key[0], key[1])
+        return self._matches_event_dedup_window(db_ts, now_wall)
+
+    def _record_event_dedup(self, key: tuple[str, int], now_wall: float, *, observe_only: bool = False) -> None:
+        cache = self._observe_event_last_roast if observe_only else self._event_last_roast
+        cache[key] = now_wall
+        cache.move_to_end(key)
+        while len(cache) > _MAX_EVENT_DEDUP_CACHE:
+            cache.popitem(last=False)
+            if not observe_only:
+                self._event_dedup_evicted = True
 
     async def _record_event_dedup_async(
         self,
@@ -2087,9 +2249,10 @@ class MarsDetectorPlugin(MaiBotPlugin):
         now_wall: float,
         *,
         persist: bool = True,
+        observe_only: bool = False,
     ) -> None:
-        self._record_event_dedup(key, now_wall)
-        if persist:
+        self._record_event_dedup(key, now_wall, observe_only=observe_only)
+        if persist and not observe_only:
             store = self._ensure_store()
             await asyncio.to_thread(store.record_roasted_event, key[0], key[1], now_wall)
 
@@ -2153,15 +2316,22 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 store.find_pending_image_entries,
                 session_id,
                 min_ts=min_ts,
-                limit=_BACKFILL_BATCH_LIMIT,
+                limit=_BACKFILL_BATCH_LIMIT + 1,
+                exclude_entry_ids=tuple(self._backfill_skipped_entry_ids.keys()),
             )
-            candidates = [entry for entry in pending if entry.entry_id not in self._backfill_skipped_entry_ids]
+            has_more_batches = len(pending) > _BACKFILL_BATCH_LIMIT
+            candidates = [
+                entry
+                for entry in pending[:_BACKFILL_BATCH_LIMIT]
+                if entry.entry_id not in self._backfill_skipped_entry_ids
+            ]
             if not candidates:
-                self._sessions_with_pending_images.pop(session_id, None)
+                if not has_more_batches:
+                    self._sessions_with_pending_images.pop(session_id, None)
                 return 0
 
             updated_count = 0
-            still_waiting = False
+            still_waiting = has_more_batches
             for entry in candidates:
                 digests: list[ImageDigest] = []
                 entry_has_pending = False
@@ -2198,6 +2368,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 if not digests:
                     if not entry_has_pending:
                         self._mark_backfill_skipped(entry.entry_id)
+                        await asyncio.to_thread(store.clear_images_pending, entry.entry_id, session_id)
                     continue
 
                 urls = _collect_urls_with_images(entry.summary_text, digests) if dcfg.enable_url_match else []
@@ -2229,6 +2400,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                         image_categories=[d.category for d in digests if d.category],
                         embedding_blob=embedding_blob,
                         embedding_dim=embedding_dim,
+                        images_pending=entry_has_pending,
                     )
                     if ok:
                         updated_count += 1
@@ -2237,6 +2409,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                         self._mark_backfill_skipped(entry.entry_id)
                 elif not entry_has_pending:
                     self._mark_backfill_skipped(entry.entry_id)
+                    await asyncio.to_thread(store.clear_images_pending, entry.entry_id, session_id)
 
             if not still_waiting:
                 self._sessions_with_pending_images.pop(session_id, None)
@@ -2314,6 +2487,18 @@ class MarsDetectorPlugin(MaiBotPlugin):
             return None, "no_client", 0.0
 
         resolved_current = await self._resolve_display_summary(current_summary, current_image_hashes)
+        sender_aliases: dict[str, str] = {}
+
+        def _anon_sender(raw_name: str) -> str:
+            key = str(raw_name or "").strip()
+            if not key:
+                return "user_0"
+            alias = sender_aliases.get(key)
+            if alias is None:
+                alias = f"user_{len(sender_aliases) + 1}"
+                sender_aliases[key] = alias
+            return alias
+
         cid_map: dict[str, _Candidate] = {}
         payload_candidates: list[dict[str, Any]] = []
         for idx, cand in enumerate(candidates, start=1):
@@ -2323,25 +2508,25 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 cand.entry.summary_text,
                 cand.entry.image_hashes,
             )
-            signal = cand.score_desc
+            signal = redact(cand.score_desc)
             payload_candidates.append(
                 {
                     "candidate_id": cid,
                     "age": format_elapsed_zh(max(0.0, msg_ts - cand.entry.timestamp)),
-                    "sender": cand.entry.sender_name,
+                    "sender": _anon_sender(cand.entry.sender_name),
                     "signal": signal,
-                    "summary": cand_summary[:600],
+                    "summary": redact(cand_summary)[:600],
                 }
             )
 
         current_payload: dict[str, Any] = {
-            "sender": current_sender,
-            "summary": resolved_current[:600],
+            "sender": _anon_sender(current_sender),
+            "summary": redact(resolved_current)[:600],
         }
-        clean_sender_text = str(sender_text or "").strip()
+        clean_sender_text = redact(str(sender_text or "").strip())
         if clean_sender_text:
             current_payload["sender_text"] = clean_sender_text[:300]
-        clean_followups = [str(t or "").strip()[:300] for t in followup_texts if str(t or "").strip()]
+        clean_followups = [redact(str(t or "").strip())[:300] for t in followup_texts if str(t or "").strip()]
         if clean_followups:
             current_payload["followup_texts"] = clean_followups[:5]
 
