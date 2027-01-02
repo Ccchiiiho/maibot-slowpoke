@@ -54,6 +54,7 @@ from .features import (
     build_semantic_index_text,
     extract_forward_digest,
     extract_normalized_urls,
+    extract_reply_context,
     extract_sender_plain_text,
     format_elapsed_zh,
     has_announcement_keyword,
@@ -805,14 +806,25 @@ class MarsDetectorPlugin(MaiBotPlugin):
             else 0.0
         )
 
+        reply_ctx = extract_reply_context(message)
+        exclude_mids = tuple(
+            dict.fromkeys(mid for mid in (message_id, reply_ctx.target_message_id) if mid)
+        )
+        quoted_urls = set(extract_normalized_urls(reply_ctx.target_content)) if reply_ctx.target_content else set()
+
         has_images = has_image_segments(message)
         forward_digest: Optional[ForwardDigest] = (
             extract_forward_digest(message) if dcfg.enable_forward_match else None
         )
+        sender_new_urls = [u for u in extract_normalized_urls(plain_text) if u not in quoted_urls]
+
+        # 引用本群已有消息且本人未新发图片/合并转发/新链接时，属于对原消息的直接回复讨论，不触发火星判定或公开核查
+        if reply_ctx.is_reply and not has_images and forward_digest is None and not sender_new_urls:
+            return None
 
         # 纯文字跟问仅按固定后知后觉句式触发公开核查，查不到可靠公开来源就结束；不专门识别或回打标小道消息。
         # 原有图片、链接、合并转发、资讯搬运撞车仍沿用独立 L0/L1/L2 链路。
-        if not has_images and forward_digest is None and not extract_normalized_urls(plain_text):
+        if not has_images and forward_digest is None and not sender_new_urls:
             if native_memory.possible_question(plain_text):
                 if not index_only and self._verification_allowed(group_id):
                     intent_pack = await self._public_intent(session_id, group_id, plain_text, msg_ts, message_id)
@@ -897,6 +909,8 @@ class MarsDetectorPlugin(MaiBotPlugin):
             image_phashes = [item.phash for item in image_digests if item.phash]
             image_categories = [item.category for item in image_digests if item.category]
             urls = _collect_urls_with_images(plain_text, image_digests) if dcfg.enable_url_match else []
+            if quoted_urls and urls:
+                urls = [u for u in urls if u not in quoted_urls]
             if forward_digest is not None and dcfg.enable_url_match and forward_digest.urls:
                 seen_u = set(urls)
                 for fu in forward_digest.urls:
@@ -913,7 +927,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                     forward_nodes,
                     min_ts=min_ts,
                     max_ts=msg_ts,
-                    exclude_message_id=message_id,
+                    exclude_message_ids=exclude_mids,
                     same_sender_id=sender_id,
                     same_sender_cutoff_ts=same_sender_cutoff_ts,
                 )
@@ -949,7 +963,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                         urls,
                         min_ts=min_ts,
                         max_ts=l0_max_ts,
-                        exclude_message_id=message_id,
+                        exclude_message_ids=exclude_mids,
                         same_sender_id=sender_id,
                         same_sender_cutoff_ts=same_sender_cutoff_ts,
                     )
@@ -993,7 +1007,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             forward_digest.image_hashes,
                             min_ts=min_ts,
                             max_ts=l0_max_ts,
-                            exclude_message_id=message_id,
+                            exclude_message_ids=exclude_mids,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
                             require_all=False,
@@ -1041,7 +1055,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             image_hashes,
                             min_ts=min_ts,
                             max_ts=max_ts,
-                            exclude_message_id=message_id,
+                            exclude_message_ids=exclude_mids,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
                             require_all=(image_count > 1),
@@ -1067,7 +1081,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                         strict_max_ts=strict_max_ts,
                         min_ts=min_ts,
                         max_ts=max_ts,
-                        exclude_message_id=message_id,
+                        exclude_message_ids=exclude_mids,
                         same_sender_id=sender_id,
                         same_sender_cutoff_ts=same_sender_cutoff_ts,
                     )
@@ -1139,6 +1153,8 @@ class MarsDetectorPlugin(MaiBotPlugin):
                 image_phashes = [item.phash for item in image_digests if item.phash]
                 image_categories = [item.category for item in image_digests if item.category]
                 urls = _collect_urls_with_images(plain_text, image_digests) if dcfg.enable_url_match else []
+                if quoted_urls and urls:
+                    urls = [u for u in urls if u not in quoted_urls]
 
                 if max_ts >= min_ts:
                     new_urls = [u for u in urls if u not in prev_urls]
@@ -1149,7 +1165,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             new_urls,
                             min_ts=min_ts,
                             max_ts=max_ts,
-                            exclude_message_id=message_id,
+                            exclude_message_ids=exclude_mids,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
                         )
@@ -1174,7 +1190,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             image_hashes if image_count > 1 else new_hashes,
                             min_ts=min_ts,
                             max_ts=max_ts,
-                            exclude_message_id=message_id,
+                            exclude_message_ids=exclude_mids,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
                             require_all=(image_count > 1),
@@ -1201,7 +1217,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             strict_max_ts=strict_max_ts,
                             min_ts=min_ts,
                             max_ts=max_ts,
-                            exclude_message_id=message_id,
+                            exclude_message_ids=exclude_mids,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
                         )
@@ -1275,7 +1291,7 @@ class MarsDetectorPlugin(MaiBotPlugin):
                             top_k=scan_top_k,
                             min_ts=min_ts,
                             max_ts=vec_max_ts,
-                            exclude_message_id=message_id,
+                            exclude_message_ids=exclude_mids,
                             same_sender_id=sender_id,
                             same_sender_cutoff_ts=same_sender_cutoff_ts,
                         )

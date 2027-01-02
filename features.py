@@ -120,8 +120,91 @@ def is_filler_text(text: str) -> bool:
     return bool(_FILLER_RE.fullmatch(cleaned))
 
 
+_INJECTED_MEDIA_BLOCK_RE = re.compile(
+    r"(?:^|\n)\s*\[(?:B站视频信息|B站官方AI总结|抖音视频信息|抖音视频AI总结|视频简介)(?:[：:]|\])",
+    re.I,
+)
+_REPLY_PREFIX_RE = re.compile(r"^\s*\[回复了?[^\n]{0,400}?\]\s*")
+
+
+@dataclass(frozen=True)
+class ReplyContext:
+    """入站消息的引用（reply）元信息。"""
+
+    is_reply: bool = False
+    target_message_id: str = ""
+    target_content: str = ""
+
+
+def extract_reply_context(message: dict[str, Any]) -> ReplyContext:
+    """提取消息是否引用了历史消息，以及被引用消息 ID 与原文摘要。"""
+    if not isinstance(message, dict):
+        return ReplyContext()
+    is_reply = False
+    target_id = ""
+    target_content = ""
+
+    raw = message.get("raw_message")
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict) or str(item.get("type") or "").lower() != "reply":
+                continue
+            is_reply = True
+            data = item.get("data")
+            if isinstance(data, dict):
+                target_id = str(
+                    data.get("target_message_id")
+                    or data.get("message_id")
+                    or data.get("id")
+                    or ""
+                ).strip()
+                target_content = str(
+                    data.get("target_message_content")
+                    or item.get("target_message_content")
+                    or ""
+                ).strip()
+            else:
+                target_id = str(data or item.get("target_message_id") or "").strip()
+                target_content = str(item.get("target_message_content") or "").strip()
+            break
+
+    if not target_id:
+        top_reply = message.get("reply_to")
+        if isinstance(top_reply, (str, int)) and str(top_reply).strip():
+            is_reply = True
+            target_id = str(top_reply).strip()
+        elif isinstance(message.get("reply"), dict):
+            rmap = message["reply"]
+            tid = str(rmap.get("target_message_id") or rmap.get("message_id") or rmap.get("id") or "").strip()
+            if tid:
+                is_reply = True
+                target_id = tid
+
+    if not is_reply and not (isinstance(raw, list) and raw):
+        proc = str(message.get("processed_plain_text") or "")
+        if _REPLY_PREFIX_RE.match(proc):
+            is_reply = True
+
+    return ReplyContext(
+        is_reply=is_reply,
+        target_message_id=target_id,
+        target_content=target_content,
+    )
+
+
+def _strip_reply_injected_summary(text: str) -> str:
+    """剥离第三方内容解析插件在引用消息末尾误追加的视频信息/简介注入块。"""
+    if not text:
+        return ""
+    match = _INJECTED_MEDIA_BLOCK_RE.search(text)
+    if match is None:
+        return text
+    return text[: match.start()].strip()
+
+
 def extract_sender_plain_text(message: dict[str, Any]) -> str:
-    """只提取用户本人发出的纯文本（不含引用正文与图片描述占位）。"""
+    """只提取用户本人发出的纯文本（不含引用正文、图片描述占位及引用消息中外部插件回灌的视频解析块）。"""
+    reply_ctx = extract_reply_context(message)
     raw = message.get("raw_message")
     if isinstance(raw, list) and raw:
         parts: list[str] = []
@@ -129,6 +212,10 @@ def extract_sender_plain_text(message: dict[str, Any]) -> str:
             if isinstance(item, dict) and str(item.get("type") or "").lower() == "text":
                 data = item.get("data")
                 if isinstance(data, str) and data:
+                    if reply_ctx.is_reply:
+                        data = _strip_reply_injected_summary(data)
+                        if not data:
+                            continue
                     parts.append(data)
         joined = _WHITESPACE_RE.sub(" ", "".join(parts)).strip()
         if joined:
@@ -138,7 +225,11 @@ def extract_sender_plain_text(message: dict[str, Any]) -> str:
             for item in raw
         ):
             return ""
-    fallback = _WHITESPACE_RE.sub(" ", str(message.get("processed_plain_text") or "")).strip()
+    fallback = str(message.get("processed_plain_text") or "")
+    if reply_ctx.is_reply:
+        fallback = _REPLY_PREFIX_RE.sub("", fallback)
+        fallback = _strip_reply_injected_summary(fallback)
+    fallback = _WHITESPACE_RE.sub(" ", fallback).strip()
     if _PLACEHOLDER_ONLY_RE.fullmatch(fallback):
         return ""
     return fallback

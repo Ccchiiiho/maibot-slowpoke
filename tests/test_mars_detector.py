@@ -4330,5 +4330,177 @@ class TestNativeMarsDetectorPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_reply_message_never_triggers_mars_on_quoted_card_or_origin(self) -> None:
+        """回归验证：引用原消息（小程序卡片/链接/文本/旧图）不触发火星或公开核查，且过滤外部插件回灌摘要，不影响同人引用追问撤警。"""
+
+        async def _run() -> None:
+            t0 = 1_700_000_000.0
+            h_card_img = "21" * 32
+            h_old_img = "32" * 32
+            ctx = _FakeNativeCtx(
+                self._tmp,
+                image_rows={
+                    h_card_img: {
+                        "image_hash": h_card_img,
+                        "vlm_processed": True,
+                        "is_banned": False,
+                        "description": "【截图】B站视频封面 Deft直播谈在军队被霸凌",
+                    },
+                    h_old_img: {
+                        "image_hash": h_old_img,
+                        "vlm_processed": True,
+                        "is_banned": False,
+                        "description": "【截图】某新番定档预告主视觉海报",
+                    },
+                },
+                embeddings={
+                    "Deft直播谈在军队被霸凌": [1.0, 0.0, 0.0, 0.0],
+                    "飞行员在军队也要被霸凌": [0.99, 0.1, 0.0, 0.0],
+                    "新番定档预告": [0.0, 1.0, 0.0, 0.0],
+                },
+            )
+            captured: list[dict[str, Any]] = []
+            cfg = MarsDetectorConfig()
+            cfg.scope.mode = "all"
+            cfg.roast.planner_first = False
+            cfg.roast.followup_hold_seconds = 0.25
+            cfg.roast.group_cooldown_seconds = 10
+            cfg.roast.event_dedup_seconds = 0
+            cfg.detection.min_age_minutes = 10.0
+            dc = _make_mock_decision_client(captured=captured, choice="same_news_or_meme", prob=0.95)
+            plugin = self._build_plugin(ctx, cfg=cfg, decision_client=dc, disable_hold=False)
+            try:
+                # 1. 原消息：群友发 B 站小程序卡片 + 外部解析插件追加的 [B站视频信息]
+                orig_card_msg = _make_group_msg(
+                    message_id="1472685683",
+                    sender_id="u_card",
+                    sender_name="傷跡と幻肢痛",
+                    timestamp=t0,
+                    text=(
+                        "[小程序] 哔哩哔哩：Deft直播谈在军队被霸凌！链接: https://b23.tv/UHK5TfJ\n"
+                        "[B站视频信息: 《Deft直播谈在军队被霸凌！》 | UP: BLG真的是冠军 | 时长: 0:34]"
+                    ),
+                    image_items=[{"hash": h_card_img}],
+                )
+                await plugin.process_group_message(orig_card_msg, index_only=True)
+
+                # 另存一条普通旧图原消息 h_old_img
+                await plugin.process_group_message(
+                    _make_group_msg(
+                        message_id="orig_old_img",
+                        sender_id="u_orig_img",
+                        sender_name="情报员",
+                        timestamp=t0 + 60.0,
+                        image_items=[{"hash": h_old_img}],
+                    ),
+                    index_only=True,
+                )
+                indexed_before = plugin._stats["indexed"]
+
+                # 2. 复现 21:58:54 事故：另一人引用小程序卡片 1472685683，被外部插件回灌了 [B站视频信息] text 段
+                reply_card_msg = {
+                    "message_id": "1289209261",
+                    "session_id": "s_group_1",
+                    "group_id": "g_1",
+                    "sender_id": "u_mars",
+                    "sender_name": "冻鳗火星人",
+                    "timestamp": t0 + 9000.0,
+                    "raw_message": [
+                        {
+                            "type": "reply",
+                            "data": "1472685683",
+                            "target_message_content": "[小程序] 哔哩哔哩：Deft直播谈在军队被霸凌！链接: https://b23.tv/UHK5TfJ[image]",
+                        },
+                        {"type": "at", "data": {"target_user_id": "u_card"}},
+                        {"type": "text", "data": " 飞行员在军队也要被霸凌"},
+                        {
+                            "type": "text",
+                            "data": "\n[B站视频信息: 《Deft直播谈在军队被霸凌！》 | UP: BLG真的是冠军 | 时长: 0:34]",
+                        },
+                    ],
+                    "processed_plain_text": (
+                        "[回复了傷跡と幻肢痛的消息: [小程序] 哔哩哔哩：Deft直播谈在军队被霸凌！链接: https://b23.tv/UHK5TfJ] "
+                        "飞行员在军队也要被霸凌\n[B站视频信息: 《Deft直播谈在军队被霸凌！》 | UP: BLG真的是冠军 | 时长: 0:34]"
+                    ),
+                }
+                res_reply_card = await plugin.process_group_message(reply_card_msg)
+                self.assertIsNone(res_reply_card)
+                self.assertEqual(len(captured), 0, "纯文字引用卡片不应触发任何 Decision 调用")
+                self.assertEqual(len(ctx.sent_hybrids), 0)
+                self.assertEqual(plugin._stats["indexed"], indexed_before, "纯文字引用回复不应污染索引")
+
+                # 3. 引用旧消息回复带后知后觉句式 -> 不触发公开核查
+                reply_late_msg = {
+                    "message_id": "m_reply_late",
+                    "session_id": "s_group_1",
+                    "group_id": "g_1",
+                    "sender_id": "u_mars",
+                    "sender_name": "冻鳗火星人",
+                    "timestamp": t0 + 9100.0,
+                    "raw_message": [
+                        {"type": "reply", "data": "1472685683", "target_message_content": "某动画制作决定"},
+                        {"type": "text", "data": "我才知道这部作品居然真的动画化了"},
+                    ],
+                    "processed_plain_text": "[回复了消息: 某动画制作决定] 我才知道这部作品居然真的动画化了",
+                }
+                self.assertIsNone(await plugin.process_group_message(reply_late_msg))
+                self.assertEqual(len(captured), 0)
+
+                # 4. 引用旧图消息 orig_old_img 本身并重发同一张图 -> 排除被引用原消息本身，不对 orig_old_img 出警
+                reply_same_img = {
+                    "message_id": "m_reply_same_img",
+                    "session_id": "s_group_1",
+                    "group_id": "g_1",
+                    "sender_id": "u_mars",
+                    "sender_name": "冻鳗火星人",
+                    "timestamp": t0 + 9200.0,
+                    "raw_message": [
+                        {"type": "reply", "data": "orig_old_img", "target_message_content": "[图片]"},
+                        {"type": "image", "hash": h_old_img, "data": ""},
+                    ],
+                    "processed_plain_text": "[回复了消息: [图片]] [图片]",
+                }
+                res_same = await plugin.process_group_message(reply_same_img)
+                self.assertIsNone(res_same)
+                self.assertEqual(len(ctx.sent_hybrids), 0)
+
+                # 5. 发裸图挂起后，同发送者通过【引用该裸图】追问“人设是谁” -> 仍正常记录追话并立即撤警
+                captured.clear()
+                t_hold = asyncio.create_task(
+                    plugin.process_group_message(
+                        _make_group_msg(
+                            message_id="m_bare_for_reply_q",
+                            sender_id="u_asker",
+                            sender_name="提问者",
+                            timestamp=t0 + 9300.0,
+                            image_items=[{"hash": h_old_img}],
+                        )
+                    )
+                )
+                await asyncio.sleep(0.03)
+                reply_q = {
+                    "message_id": "m_reply_q",
+                    "session_id": "s_group_1",
+                    "group_id": "g_1",
+                    "sender_id": "u_asker",
+                    "sender_name": "提问者",
+                    "timestamp": t0 + 9305.0,
+                    "raw_message": [
+                        {"type": "reply", "data": "m_bare_for_reply_q", "target_message_content": "[图片]"},
+                        {"type": "text", "data": "人设是谁"},
+                    ],
+                    "processed_plain_text": "[回复了消息: [图片]] 人设是谁",
+                }
+                self.assertIsNone(await plugin.process_group_message(reply_q))
+                res_hold = await asyncio.wait_for(t_hold, 1.5)
+                assert res_hold is not None
+                self.assertFalse(res_hold["triggered"])
+                self.assertEqual(res_hold["reason"], "non_share_intent")
+                self.assertEqual(len(captured), 0)
+            finally:
+                await plugin.on_unload()
+
+        asyncio.run(_run())
+
 if __name__ == "__main__":
     unittest.main()

@@ -109,6 +109,20 @@ def _passes_sender_filter(
     return True
 
 
+def _build_exclude_ids_clause(
+    column: str,
+    exclude_message_id: str = "",
+    exclude_message_ids: Iterable[str] = (),
+) -> tuple[str, tuple[str, ...]]:
+    ids = list(dict.fromkeys(str(mid) for mid in (exclude_message_id, *exclude_message_ids) if str(mid or "")))
+    if not ids:
+        return "", ()
+    if len(ids) == 1:
+        return f"AND {column} != ?", (ids[0],)
+    placeholders = ",".join("?" for _ in ids)
+    return f"AND {column} NOT IN ({placeholders})", tuple(ids)
+
+
 class MarsStore:
     """线程安全的轻量 SQLite 火星索引库（严守 session_id 隔离）。"""
 
@@ -326,6 +340,7 @@ class MarsStore:
         min_ts: float,
         max_ts: float,
         exclude_message_id: str = "",
+        exclude_message_ids: Iterable[str] = (),
         same_sender_id: str = "",
         same_sender_cutoff_ts: float = 0.0,
     ) -> Optional[tuple[MarsEntry, str]]:
@@ -333,6 +348,7 @@ class MarsStore:
         if not session_id or not norm_urls or max_ts < min_ts:
             return None
         placeholders = ",".join("?" for _ in norm_urls)
+        excl_clause, excl_params = _build_exclude_ids_clause("e.message_id", exclude_message_id, exclude_message_ids)
         sender_clause = ""
         sender_params: tuple[Any, ...] = ()
         if same_sender_id and same_sender_cutoff_ts > 0:
@@ -351,7 +367,7 @@ class MarsStore:
                   AND u.norm_url IN ({placeholders})
                   AND u.timestamp >= ?
                   AND u.timestamp <= ?
-                  AND e.message_id != ?
+                  {excl_clause}
                   {sender_clause}
                 ORDER BY u.timestamp ASC
                 LIMIT 1
@@ -362,7 +378,7 @@ class MarsStore:
                     *norm_urls,
                     float(min_ts),
                     float(max_ts),
-                    exclude_message_id,
+                    *excl_params,
                     *sender_params,
                 ),
             ).fetchone()
@@ -378,6 +394,7 @@ class MarsStore:
         min_ts: float,
         max_ts: float,
         exclude_message_id: str = "",
+        exclude_message_ids: Iterable[str] = (),
         same_sender_id: str = "",
         same_sender_cutoff_ts: float = 0.0,
         require_all: bool = False,
@@ -386,6 +403,7 @@ class MarsStore:
         if not session_id or not clean or max_ts < min_ts:
             return None
         placeholders = ",".join("?" for _ in clean)
+        excl_clause, excl_params = _build_exclude_ids_clause("e.message_id", exclude_message_id, exclude_message_ids)
         sender_clause = ""
         sender_params: tuple[Any, ...] = ()
         if same_sender_id and same_sender_cutoff_ts > 0:
@@ -405,7 +423,7 @@ class MarsStore:
                       AND h.image_hash IN ({placeholders})
                       AND h.timestamp >= ?
                       AND h.timestamp <= ?
-                      AND e.message_id != ?
+                      {excl_clause}
                       {sender_clause}
                     GROUP BY e.id
                     HAVING COUNT(DISTINCT h.image_hash) = ?
@@ -418,7 +436,7 @@ class MarsStore:
                         *clean,
                         float(min_ts),
                         float(max_ts),
-                        exclude_message_id,
+                        *excl_params,
                         *sender_params,
                         len(clean),
                     ),
@@ -435,7 +453,7 @@ class MarsStore:
                       AND h.image_hash IN ({placeholders})
                       AND h.timestamp >= ?
                       AND h.timestamp <= ?
-                      AND e.message_id != ?
+                      {excl_clause}
                       {sender_clause}
                     ORDER BY h.timestamp ASC
                     LIMIT 1
@@ -446,7 +464,7 @@ class MarsStore:
                         *clean,
                         float(min_ts),
                         float(max_ts),
-                        exclude_message_id,
+                        *excl_params,
                         *sender_params,
                     ),
                 ).fetchone()
@@ -465,27 +483,29 @@ class MarsStore:
         strict_distance: int = -1,
         strict_max_ts: Optional[float] = None,
         exclude_message_id: str = "",
+        exclude_message_ids: Iterable[str] = (),
         same_sender_id: str = "",
         same_sender_cutoff_ts: float = 0.0,
     ) -> Optional[tuple[MarsEntry, int]]:
         clean = [str(p).lower() for p in phashes if p]
         if not session_id or not clean or max_distance < 0 or max_ts < min_ts:
             return None
+        excl_clause, excl_params = _build_exclude_ids_clause("message_id", exclude_message_id, exclude_message_ids)
         with self._lock:
             conn = self._ensure_conn()
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, sender_id, timestamp, image_phashes_json
                 FROM mars_entries
                 WHERE session_id = ?
                   AND protection_only = 0
                   AND timestamp >= ?
                   AND timestamp <= ?
-                  AND message_id != ?
+                  {excl_clause}
                   AND image_phashes_json != '[]'
                 ORDER BY timestamp ASC
                 """,
-                (session_id, float(min_ts), float(max_ts), exclude_message_id),
+                (session_id, float(min_ts), float(max_ts), *excl_params),
             ).fetchall()
 
         best_id: Optional[int] = None
@@ -528,6 +548,7 @@ class MarsStore:
         min_ts: float,
         max_ts: float,
         exclude_message_id: str = "",
+        exclude_message_ids: Iterable[str] = (),
         same_sender_id: str = "",
         same_sender_cutoff_ts: float = 0.0,
     ) -> Optional[tuple[MarsEntry, str, float]]:
@@ -537,6 +558,7 @@ class MarsStore:
         if not session_id or (not clean_fp and not cur_nodes) or max_ts < min_ts:
             return None
 
+        excl_clause, excl_params = _build_exclude_ids_clause("message_id", exclude_message_id, exclude_message_ids)
         sender_clause = ""
         sender_params: tuple[Any, ...] = ()
         if same_sender_id and same_sender_cutoff_ts > 0:
@@ -555,7 +577,7 @@ class MarsStore:
                       AND forward_fp = ?
                       AND timestamp >= ?
                       AND timestamp <= ?
-                      AND message_id != ?
+                      {excl_clause}
                       {sender_clause}
                     ORDER BY timestamp ASC
                     LIMIT 1
@@ -565,7 +587,7 @@ class MarsStore:
                         clean_fp,
                         float(min_ts),
                         float(max_ts),
-                        exclude_message_id,
+                        *excl_params,
                         *sender_params,
                     ),
                 ).fetchone()
@@ -578,7 +600,7 @@ class MarsStore:
         with self._lock:
             conn = self._ensure_conn()
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, sender_id, timestamp, forward_nodes_json
                 FROM mars_entries
                 WHERE session_id = ?
@@ -586,10 +608,10 @@ class MarsStore:
                   AND forward_nodes_json != '[]'
                   AND timestamp >= ?
                   AND timestamp <= ?
-                  AND message_id != ?
+                  {excl_clause}
                 ORDER BY timestamp ASC
                 """,
-                (session_id, float(min_ts), float(max_ts), exclude_message_id),
+                (session_id, float(min_ts), float(max_ts), *excl_params),
             ).fetchall()
 
         best_id: Optional[int] = None
@@ -723,27 +745,29 @@ class MarsStore:
         min_ts: float,
         max_ts: float,
         exclude_message_id: str = "",
+        exclude_message_ids: Iterable[str] = (),
         same_sender_id: str = "",
         same_sender_cutoff_ts: float = 0.0,
     ) -> list[tuple[MarsEntry, float]]:
         if not session_id or not query_blob or query_dim <= 0 or max_ts < min_ts:
             return []
+        excl_clause, excl_params = _build_exclude_ids_clause("message_id", exclude_message_id, exclude_message_ids)
         with self._lock:
             conn = self._ensure_conn()
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, sender_id, timestamp, embedding
                 FROM mars_entries
                 WHERE session_id = ?
                   AND protection_only = 0
                   AND timestamp >= ?
                   AND timestamp <= ?
-                  AND message_id != ?
+                  {excl_clause}
                   AND embedding IS NOT NULL
                   AND embedding_dim = ?
                 ORDER BY timestamp DESC
                 """,
-                (session_id, float(min_ts), float(max_ts), exclude_message_id, int(query_dim)),
+                (session_id, float(min_ts), float(max_ts), *excl_params, int(query_dim)),
             ).fetchall()
 
         if not rows:
